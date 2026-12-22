@@ -10,6 +10,10 @@ The server is a single Rust binary with no database: `axum` serves pages and han
 - **Video or text-only**, skip to the next person at any time.
 - **Built for abuse**: per-connection rate limits, a per-IP connection cap, strict input checks, and slow or dead clients are cut off.
 
+[![20-second tour of Passerby: the app, its benchmarks and its architecture](demo/passerby-short.gif)](demo/passerby-short.mp4)
+
+Click it for the [20-second video with sound](demo/passerby-short.mp4). The numbers are explained in the load-test table below.
+
 ## Run it
 
 ```
@@ -41,16 +45,16 @@ The browser test makes real video calls, skips 20 times checking for a fresh mov
 |---:|---:|---:|---:|---:|
 | 10,000 | 0.2 / 0.8 ms | 0.1 / 0.3 ms | 9 MB | 0.03 |
 | 50,000 | 0.2 / 2.4 ms | 0.2 / 1.9 ms | 26 MB | 0.14 |
-| 100,000 (2 runs) | 0.3-0.4 / 2 ms | 0.4-0.5 / 2 ms | 44 MB | 0.31-0.38 |
+| 100,000 (8 runs) | 0.3-0.7 / 2-3 ms | 0.4-0.7 / 2-3 ms | 44 MB | 0.31-0.53 |
 | 200,000 (3 runs) | 0.4-1.0 / 3-419 ms | 0.5-1.0 / 4-414 ms | 84 MB | 0.48-0.95 |
-| 300,000 (1 run) | 0.6 / 11 ms | 0.7 / 12 ms | 130 MB | 0.71 |
+| 300,000 (3 runs) | 0.6-0.9 / 11-26 ms | 0.7-1.0 / 12-27 ms | 130 MB | 0.71-0.94 |
 
 Match time is from asking for a partner to getting one. Each fake user sends a message every 5 seconds and changes partner every 20-40 seconds, in text mode with no preferences. That is the easy case for the matchmaker, because almost nobody has to wait. The hard case is people with varied interests, who hold out up to 6 seconds for a better match while the queue grows:
 
 | 100,000 users, two interests each out of 20,000 | Message delivery, median / p99 | CPU (of 2 cores) |
 |---|---:|---:|
 | Arriving at 5,000 per second | 0.4 / 2.7 ms | 0.29 |
-| All reconnecting within a second, as after a restart | 0.5 / 2.0 ms | 0.36 |
+| All reconnecting within a second, as after a restart | 0.5-0.6 / 2.0-2.5 ms | 0.36-0.45 |
 | The same, before the matchmaker had an index | 0.5 / 4,869 ms | 0.46 |
 
 **How to read these.**
@@ -58,6 +62,7 @@ Match time is from asking for a partner to getting one. Each fake user sends a m
 - They are server speed, not internet speed. Real users add their own network delay.
 - Server and fake users ran on one machine (Apple M4 laptop, Linux VM), on separate cores, for 15-20 seconds after everyone had connected, at up to 5,000 new connections per second. A cheap VPS core is slower than an M4 core.
 - The slowest 1% varies a lot between runs. One more run at 100,000 is not in the table: its p99 was 3.5 s. The fake users' own CPU use rose fourfold in the same run, which points at the laptop rather than the server, but the cause isn't proven. Two reruns gave 2 ms.
+- The ranges cover two days. The laptop was about a third slower on the second, for old and new code alike when run back to back.
 - At 10,000 the match time is from people arriving, since few changed partner while measuring.
 - Memory is the server process only, after a gradual arrival. When everyone arrived at once it was between 68 and 435 MB. The Linux kernel keeps its own memory for every open connection on top of that, which this test doesn't measure.
 - 300,000 is where testing stopped, not a measured limit.

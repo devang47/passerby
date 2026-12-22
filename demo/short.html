@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Passerby, 20 seconds</title>
+<!-- Square cut for social posts. Like video.html, every frame is a pure function of time: seek(t). -->
+<style>
+  :root { --bg:#0f1014; --text:#eceef2; --muted:#a3a9b6; --accent:#ffd24a; }
+  * { box-sizing:border-box; margin:0; }
+  body { width:1080px; height:1080px; overflow:hidden; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; -webkit-font-smoothing:antialiased; }
+  canvas, .s { position:absolute; inset:0; }
+  .s > * { position:absolute; left:70px; right:70px; }
+  .big { font-weight:700; letter-spacing:-0.045em; line-height:1; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  h2 { font-size:66px; line-height:1.08; letter-spacing:-0.03em; font-weight:700; }
+  p { font-size:38px; line-height:1.3; color:var(--muted); }
+  .note { font-size:28px; bottom:44px; }
+  .num { font-weight:700; letter-spacing:-0.035em; line-height:1; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  .num i { font-style:normal; font-weight:500; font-size:.5em; letter-spacing:0; color:var(--muted); }
+  .cell { position:absolute; } .cell p { font-size:32px; margin-top:10px; line-height:1.2; }
+  .row { position:absolute; left:0; width:940px; height:122px; border-top:2px solid #2c303a; display:grid; grid-template-columns:230px 200px 200px 160px 150px; align-items:center; font-size:46px; }
+  .row small { display:block; font-size:27px; font-weight:400; letter-spacing:0; color:var(--muted); margin-top:7px; }
+  .hd { font-size:28px; color:var(--muted); height:64px; border:0; }
+  s { color:var(--muted); text-decoration-thickness:3px; }
+</style>
+<body>
+<canvas id="c" width="1080" height="1080"></canvas>
+<div class="s" id="intro">
+  <div class="big" style="top:64px;left:216px;font-size:112px">Passerby</div>
+  <h2 style="top:206px;font-size:46px;line-height:1.2;letter-spacing:-.02em">Random video and text chat.<br>One click, one stranger, no account.</h2>
+  <div style="top:352px;height:588px;overflow:hidden;border-radius:20px;border:2px solid #2c303a"><iframe id="film" src="video.html" width="1920" height="1080" style="position:absolute;border:0;transform-origin:0 0"></iframe></div>
+  <p class="note" style="font-size:34px">Server written in Rust. No database.</p></div>
+<div class="s" id="crowd"><div class="big" id="n" style="top:70px;font-size:232px"></div><h2 style="top:318px;font-size:58px">people chatting at once.<br>Two CPU cores. Nobody dropped.</h2><div id="stats" style="top:530px"></div><p class="note">Load test with simulated text chats, on a laptop</p></div>
+<div class="s" id="table"><h2 style="top:60px">Every size I tested.</h2><div id="rows" style="top:225px"></div><p class="note">Large: typical. Small: slowest 1%, which varies between runs.</p></div>
+<div class="s" id="loops"><h2 style="top:60px">I took the matchmaker out of the message path.</h2><div id="gains" style="top:770px"></div><p class="note">Same machine, measured back to back</p></div>
+<div class="s" id="fixes"><h2 style="top:60px">Then I went after the worst case.</h2><div id="bars" style="top:0"></div></div>
+<div class="s" id="net"><h2 style="top:60px">Video skips the server.</h2></div>
+<div class="s" id="proof"><h2 style="top:60px">Built to be attacked.</h2><div id="facts" style="top:0"></div></div>
+<div class="s" id="end" style="text-align:center"><div class="big" style="top:520px;font-size:160px">Passerby</div><h2 style="top:715px;font-size:52px;line-height:1.25">300,000 people on two cores.<br>One Rust binary, no database.</h2></div>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id), c = $('c').getContext('2d'), W = 1080, Y = '#ffd24a', T = '#eceef2', G = '#8d94a3', R = '#ff7a6e';
+const clamp = (x) => Math.min(1, Math.max(0, x)), prog = (t, a, b) => clamp((t - a) / (b - a)), out = (x) => 1 - (1 - x) ** 4;
+const inOut = (x) => x < 0.5 ? 4 * x ** 3 : 1 - (-2 * x + 2) ** 3 / 2, lerp = (a, b, x) => a + (b - a) * x;
+const rnd = (n) => { const x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
+const disc = (x, y, r, f, a = 1) => { c.globalAlpha = a; c.fillStyle = f; c.beginPath(); c.arc(x, y, r, 0, 7); c.fill(); c.globalAlpha = 1; };
+const SCENES = [['intro', 0, 3.2], ['crowd', 3.2, 5.9], ['table', 5.9, 8.7], ['loops', 8.7, 11.7], ['fixes', 11.7, 14.2], ['net', 14.2, 16.2], ['proof', 16.2, 18.4], ['end', 18.4, 20]];
+const rise = (el, s, at) => { const x = out(prog(s, at, at + 0.45)); el.style.opacity = x; el.style.transform = `translateY(${(1 - x) * 24}px)`; };
+const put = (id, list, f) => { $(id).innerHTML = list.map(f).join(''); return [...$(id).children]; };
+const cell = (x, y, size, num, text, w = 450) => `<div class="cell" style="left:${x}px;top:${y}px;width:${w}px"><div class="num" style="font-size:${size}px">${num}</div><p>${text}</p></div>`;
+const stats = put('stats', [['0.6–0.9<i> ms</i>', 'to find a partner, typically'], ['0.7–1.0<i> ms</i>', 'to deliver a message, typically'], ['130<i> MB</i>', 'of memory, 0.4 KB a person'], ['0.7–0.9<i> cores</i>', 'in use, of the two']], ([n, l], i) => cell(i % 2 * 490, (i >> 1) * 215, 92, n, l));
+const rows = put('rows', [['Online', 'Match', 'Message', 'Memory', 'Cores'], ['10,000', '0.2|0.8', '0.1|0.3', '9', '0.03'], ['50,000', '0.2|2.4', '0.2|1.9', '26', '0.14'], ['100,000', '0.3–0.7|2–3', '0.4–0.7|2–3', '44', '0.31–0.53'], ['200,000', '0.4–1.0|3–419', '0.5–1.0|4–414', '84', '0.48–0.95'], ['300,000', '0.6–0.9|11–26', '0.7–1.0|12–27', '130', '0.71–0.94']],
+  (r, i) => `<div class="row ${i ? 'num' : 'hd'}" style="top:${i ? 64 + (i - 1) * 132 : 0}px">` + r.map((v, k) => { const [a, b] = v.split('|'); return `<span style="${i && !k ? 'color:' + Y : ''}${i && v.length > 7 && k && a.length > 4 ? `;font-size:${k === 4 ? 29 : 36}px` : ''}">${a}${i && k === 3 ? '<i> MB</i>' : ''}${b ? `<i> ms</i><small>${b} ms</small>` : ''}</span>`; }).join('') + '</div>');
+const GAINS = [[918, 40, 0, 'MB', 'server memory,<br>100,000 people'], [0.53, 0.31, 2, 'cores', 'CPU in use,<br>100,000 people'], [2500, 0.5, 1, 'ms', 'typical match,<br>200,000 people']];
+const gains = put('gains', GAINS, (g, i) => cell(i * 325, 0, 76, '', g[4], 310));
+const BARS = [['100,000 people reconnect at once', 4869, 2, 'ms', 'slowest 1% of messages, 2–2.5 ms over two runs'], ['One matching pass, 10,000 waiting', 7400, 0.01, 'ms', 'after indexing people by interest'], ['Hidden stall on every match', 40, 0, 'ms', 'found by load testing, fixed with TCP_NODELAY']];
+const bars = put('bars', BARS, (b, i) => `<div class="cell" style="left:0;top:${235 + i * 270}px;width:940px"><div style="font-size:38px;font-weight:650">${b[0]}</div><div class="num" style="font-size:96px;margin-top:88px"></div><p style="position:absolute;right:0;bottom:8px;text-align:right;width:430px;font-size:30px">${b[4]}</p></div>`);
+const facts = put('facts', [['3,000,000', 'damaged streams thrown at my WebSocket parser, checked against an established library'], ['20 messages', 'in a burst is the limit. Then a flooder is cut off, and told why.'], ['256 KB', 'is the most that waits for a slow reader. Then it is dropped.'], ['20 skips', 'in real Chrome, with a clean video call every time']], ([n, l], i) => cell(0, 215 + i * 205, 92, n, l, 940));
+// Eight people around the centre, in pairs.
+const P = Array.from({ length: 8 }, (_, i) => [540 + Math.cos(i * Math.PI / 4 + 0.39) * 330, 495 + Math.sin(i * Math.PI / 4 + 0.39) * 215]), PAIRS = [[0, 1], [2, 3], [4, 5], [6, 7]];
+
+function line(pts, t, color, a, dash) { // two streams of dots, one each way
+  c.globalAlpha = a * 0.5; c.strokeStyle = color; c.lineWidth = 5; c.setLineDash(dash ? [12, 12] : []); c.beginPath(); pts.forEach((p, i) => i ? c.lineTo(...p) : c.moveTo(...p)); c.stroke(); c.setLineDash([]);
+  const seg = pts.slice(1).map((p, i) => Math.hypot(p[0] - pts[i][0], p[1] - pts[i][1])), len = seg.reduce((x, y) => x + y);
+  const at = (s) => { let i = 0; while (i < seg.length - 1 && s > seg[i]) s -= seg[i++]; const k = s / seg[i]; return [lerp(pts[i][0], pts[i + 1][0], k), lerp(pts[i][1], pts[i + 1][1], k)]; };
+  for (let s = (t * 260) % 80; s < len; s += 80) { disc(...at(s), 9, color, a); disc(...at(len - s), 9, T, a); }
+}
+function box(x, y, w, h, title, sub, a, edge = '#5d6370') {
+  c.globalAlpha = a; c.fillStyle = '#181a20'; c.strokeStyle = edge; c.lineWidth = 3; c.beginPath(); c.roundRect(x, y, w, h, 20); c.fill(); c.stroke();
+  c.textAlign = 'center'; c.fillStyle = T; c.font = '650 36px system-ui'; c.fillText(title, x + w / 2, y + h / 2 - (sub ? 6 : -12)); if (sub) { c.fillStyle = '#a3a9b6'; c.font = '400 28px system-ui'; c.fillText(sub, x + w / 2, y + h / 2 + 34); } c.globalAlpha = 1;
+}
+
+function seek(t) {
+  c.clearRect(0, 0, W, W); let now;
+  for (const [id, a, b] of SCENES) {
+    const on = t >= a && t < b; $(id).style.display = on ? '' : 'none';
+    if (on) { now = id; const x = a ? out(prog(t, a, a + 0.4)) : 1; $(id).style.opacity = Math.min(x, id === 'end' ? 1 : 1 - prog(t, b - 0.12, b)); $(id).style.transform = `translateY(${(1 - x) * 26}px)`; }
+  }
+  const s = t - SCENES.find((x) => x[0] === now)[1], fade = +$(now).style.opacity;
+  if (now === 'intro') {
+    disc(98, 122, 28, Y, fade); disc(166, 122, 28, T, fade); $('film').contentWindow.seek(11 + 2.4 + s * 1.9);
+  } else if (now === 'crowd') {
+    const n = lerp(10000, 300000, inOut(prog(s, 0, 1.2)));
+    $('n').textContent = (Math.round(n / 100) * 100).toLocaleString('en'); stats.forEach((el, i) => rise(el, s, 0.5 + i * 0.15));
+    for (let i = 0; i < 1296; i++) { if (rnd(i + 7) * 300000 > n) continue; const x = 15 + (i % 36) * 30, y = 15 + Math.floor(i / 36) * 30; disc(x, y, 6, i % 7 ? G : Y, fade * (x < 1000 && x > 60 && y > 50 || y > 960 ? 0.07 : 0.6)); }
+  } else if (now === 'table') rows.forEach((el, i) => rise(el, s, i * 0.12));
+  else if (now === 'loops') {
+    const v = inOut(prog(s, 0.8, 1.4)), m = inOut(prog(s, 0.9, 1.7));
+    gains.forEach((el, i) => { const [a, b, dp, u] = GAINS[i], x = a * (b / a) ** m; el.firstChild.innerHTML = `${x.toLocaleString('en', { minimumFractionDigits: x < 10 ? dp : 0, maximumFractionDigits: x < 10 ? dp : 0 })}<i> ${u}</i>`; el.firstChild.style.color = m > 0.5 ? Y : ''; });
+    c.lineWidth = 4;
+    PAIRS.forEach(([i, j], k) => {
+      const A = P[i], B = P[j], old = v < 0.5, a = fade * Math.abs(v - 0.5) * 2, mid = [540, 495];
+      c.globalAlpha = a * 0.4; c.strokeStyle = G; c.beginPath(); c.moveTo(...A); if (old) c.lineTo(...mid); c.lineTo(...B); c.stroke();
+      const x = ((s * (old ? 1.1 : 2) + k * 0.27) % 1), at = old ? (x < 0.5 ? [A, mid, x * 2] : [mid, B, x * 2 - 1]) : [A, B, x];
+      disc(lerp(at[0][0], at[1][0], at[2]), lerp(at[0][1], at[1][1], at[2]), 14, old ? R : Y, a);
+    });
+    P.forEach(([x, y], i) => { const z = 48 * (1 - v); c.globalAlpha = fade * (1 - v); c.fillStyle = '#3a3f4b'; c.beginPath(); c.roundRect(x - z, y - z, z * 2, z * 2, 14); c.fill(); disc(x, y, 30, i % 2 ? T : Y, fade); });
+    c.globalAlpha = fade * lerp(1, 0.3, v); c.fillStyle = '#181a20'; c.strokeStyle = v < 0.5 ? R : '#5d6370'; c.beginPath(); c.roundRect(405, 449, 270, 92, 20); c.fill(); c.stroke();
+    c.fillStyle = T; c.font = '650 38px system-ui'; c.textAlign = 'center'; c.fillText('Matchmaker', 540, 508); c.globalAlpha = 1;
+  } else if (now === 'fixes') {
+    bars.forEach((el, i) => {
+      const [, a, b, u] = BARS[i], at = 0.1 + i * 0.4, m = inOut(prog(s, at + 0.45, at + 0.95)), v = lerp(a, b, m), y = 235 + i * 270 + 62; rise(el, s, at);
+      el.children[1].innerHTML = m === 1 && b === 0.01 ? '&lt; 0.01<i> ms</i>' : m === 1 && !b ? 'gone' : `${Math.round(v).toLocaleString('en')}<i> ${u}</i>`; el.children[1].style.color = m > 0.5 ? Y : '';
+      c.globalAlpha = fade * prog(s, at, at + 0.3); c.fillStyle = '#22252d'; c.beginPath(); c.roundRect(70, y, 940, 58, 12); c.fill();
+      c.fillStyle = m > 0.5 ? Y : R; c.beginPath(); c.roundRect(70, y, Math.max(8, 940 * out(prog(s, at, at + 0.4)) * v / a), 58, m > 0.95 ? 4 : 12); c.fill(); c.globalAlpha = 1;
+    });
+  } else if (now === 'net') {
+    const cut = inOut(prog(s, 0.95, 1.2)), a = fade;
+    line([[310, 275], [770, 275]], t, Y, a * (1 - cut));
+    c.fillStyle = T; c.font = '500 30px system-ui'; c.textAlign = 'center'; c.globalAlpha = a * (1 - cut); c.fillText('video, direct', 540, 235); c.globalAlpha = a * cut; c.fillText('blocked? use the relay', 540, 235);
+    c.strokeStyle = R; c.lineWidth = 9; c.lineCap = 'round'; c.beginPath(); c.moveTo(518, 253); c.lineTo(562, 297); c.moveTo(562, 253); c.lineTo(518, 297); c.stroke(); c.globalAlpha = 1;
+    line([[250, 340], [250, 455], [830, 455], [830, 340]], t, Y, a * cut);
+    line([[130, 340], [130, 650], [540, 650], [540, 700]], t, G, a * 0.8); line([[950, 340], [950, 650], [540, 650], [540, 700]], t, G, a * 0.8);
+    box(70, 210, 240, 130, 'You', 'browser', a); box(770, 210, 240, 130, 'Stranger', 'browser', a); box(390, 395, 300, 120, 'Relay', 'only if needed', a * lerp(0.35, 1, cut), cut > 0.5 ? Y : undefined);
+    c.globalAlpha = a; c.fillStyle = '#13151a'; c.strokeStyle = '#2c303a'; c.lineWidth = 3; c.beginPath(); c.roundRect(70, 700, 940, 300, 28); c.fill(); c.stroke(); c.fillStyle = '#a3a9b6'; c.font = '400 30px system-ui'; c.textAlign = 'left'; c.fillText('One Rust process: text chat and matching', 104, 756); c.globalAlpha = 1;
+    [['Web server', 'pages, handshakes'], ['Event loops', 'one per core'], ['Matchmaker', 'in memory']].forEach(([x, y], i) => box(100 + i * 298, 800, 284, 150, x, y, a, i === 1 ? Y : undefined));
+  } else if (now === 'proof') facts.forEach((el, i) => rise(el, s, 0.1 + i * 0.22));
+  else { const x = out(prog(s, 0, 0.6)); disc(lerp(-90, 445, x), 350, 72, Y); disc(lerp(1170, 635, x), 350, 72, T); }
+}
+const film = $('film'), k = 936 / 1318; film.style.transform = `translate(${-530 * k}px,${-122 * k}px) scale(${k})`;
+const wait = setInterval(() => { if (!film.contentWindow.ready) return; clearInterval(wait); seek(0); window.ready = true; }, 50);
+if (location.search.includes('play')) { const t0 = performance.now(), f = (n) => { if (window.ready) seek(((n - t0) / 1000) % 20); requestAnimationFrame(f); }; requestAnimationFrame(f); }
+</script>
+</body>
+</html>
