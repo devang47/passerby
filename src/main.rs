@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
-use axum::http::{HeaderName, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -18,6 +18,7 @@ use hyper::server::conn::http1;
 use hyper::upgrade::OnUpgrade;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::time::sleep;
@@ -27,6 +28,12 @@ use eventloop::Loops;
 
 /// To send a request's headers, or to come back with another request on the same connection.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+/// For everything on one plain HTTP connection. Browsers and proxies open a new one without notice.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(60);
+/// For requests still in progress once a connection is told to end.
+const HTTP_GRACE: Duration = Duration::from_secs(5);
+/// Plain HTTP connections allowed per address, as a multiple of `MAX_PER_IP`.
+const HTTP_PER_WS: usize = 10;
 const PING_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
@@ -90,15 +97,18 @@ async fn ws(
         return StatusCode::BAD_REQUEST.into_response();
     };
     let ip = net::client_ip(peer.ip(), &parts.headers, app.trust_proxy);
-    let Some(slot) = app.slots.take(ip) else {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
-    };
+    let slot = app.slots.take(ip);
     tokio::spawn(async move {
         let Ok(upgraded) = upgrade.await else { return };
         let parts = upgraded
             .downcast::<TokioIo<TcpStream>>()
             .expect("serve() uses this type");
-        if let Ok(tcp) = parts.io.into_inner().into_std() {
+        let mut tcp = parts.io.into_inner();
+        let Some(slot) = slot else {
+            let _ = tcp.write_all(ws::TOO_MANY).await;
+            return;
+        };
+        if let Ok(tcp) = tcp.into_std() {
             app.loops.add(tcp, parts.read_buf, slot);
         }
     });
@@ -116,10 +126,15 @@ async fn ws(
         .into_response()
 }
 
-async fn ice(State(app): State<App>) -> impl IntoResponse {
+async fn ice(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    State(app): State<App>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let ip = net::client_ip(peer.ip(), &headers, app.trust_proxy);
     (
         [(header::CACHE_CONTROL, "no-store")],
-        Json(net::ice_servers(app.turn.as_ref())),
+        Json(net::ice_servers(app.turn.as_ref(), ip)),
     )
 }
 
@@ -144,11 +159,13 @@ async fn security_headers(mut res: Response) -> Response {
 }
 
 /// Accepts connections until `stop`, then lets requests in progress finish.
-/// `axum::serve` would do, but it lets a client take forever to send its headers.
+/// `axum::serve` would do, but it lets a client take forever to send its headers or read its reply.
 async fn serve(listener: TcpListener, app: App, stop: impl Future<Output = ()>) {
     let mut http = http1::Builder::new();
     http.timer(TokioTimer::new())
         .header_read_timeout(HEADER_TIMEOUT);
+    // Behind a proxy every connection comes from the proxy, which does its own limiting.
+    let slots = (!app.trust_proxy).then(|| net::IpSlots::new(app.slots.max * HTTP_PER_WS));
     let service = TowerToHyperService::new(router(app));
     let (stop_all, stopping) = watch::channel(());
     let mut stop = std::pin::pin!(stop);
@@ -163,6 +180,13 @@ async fn serve(listener: TcpListener, app: App, stop: impl Future<Output = ()>) 
                 }
             },
         };
+        let slot = match &slots {
+            Some(slots) => match slots.take(net::client_ip(peer.ip(), &HeaderMap::new(), false)) {
+                None => continue, // hangs up
+                slot => slot,
+            },
+            None => None,
+        };
         // Without this, two small frames in a row (`online`, `matched`) stall 40 ms on a delayed ACK.
         let _ = tcp.set_nodelay(true);
         let service = service.clone();
@@ -175,17 +199,20 @@ async fn serve(listener: TcpListener, app: App, stop: impl Future<Output = ()>) 
             .with_upgrades();
         let mut stopping = stopping.clone();
         tokio::spawn(async move {
+            let _slot = slot;
             let mut conn = std::pin::pin!(conn);
             tokio::select! {
-                _ = conn.as_mut() => return,
-                _ = stopping.changed() => conn.as_mut().graceful_shutdown(),
+                _ = conn.as_mut() => return, // over, or upgraded to a WebSocket
+                _ = stopping.changed() => {}
+                _ = sleep(HTTP_TIMEOUT) => {}
             }
-            let _ = conn.await;
+            conn.as_mut().graceful_shutdown();
+            let _ = tokio::time::timeout(HTTP_GRACE, conn).await;
         });
     }
     drop((listener, stopping));
     let _ = stop_all.send(());
-    let _ = tokio::time::timeout(Duration::from_secs(5), stop_all.closed()).await;
+    let _ = tokio::time::timeout(HTTP_GRACE, stop_all.closed()).await;
 }
 
 async fn shutdown_signal(loops: Arc<Loops>) {
@@ -228,14 +255,17 @@ mod tests {
 
     use futures_util::{SinkExt, StreamExt};
     use serde_json::{Value, json};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
     use tokio_tungstenite::tungstenite::Message;
 
     type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
     /// Starts a server with three loops, so partners end up both on the same one and on different ones.
     async fn start(max_per_ip: usize, ping_every: Duration) -> (String, Arc<Loops>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_send_buffer_size(16 * 1024).unwrap(); // so that slow clients show soon
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(1024).unwrap();
         let url = format!("ws://{}/ws", listener.local_addr().unwrap());
         let loops = Loops::spawn(3, ping_every).unwrap();
         let app = App {
@@ -259,6 +289,14 @@ mod tests {
         })
         .await
         .expect("server should have closed the socket");
+    }
+
+    async fn close_code(ws: &mut Ws) -> u16 {
+        loop {
+            if let Message::Close(Some(frame)) = ws.next().await.unwrap().unwrap() {
+                return frame.code.into();
+            }
+        }
     }
 
     async fn send(ws: &mut Ws, v: Value) {
@@ -319,7 +357,7 @@ mod tests {
 
         // Garbage, then an over-limit flood, then an oversized frame.
         let mut c = connect(&url).await;
-        assert!(tokio_tungstenite::connect_async(&url).await.is_err()); // 4th from this IP
+        assert_eq!(close_code(&mut connect(&url).await).await, 4029); // 4th from this IP
         for _ in 0..50 {
             let _ = c.send(Message::Text("{]".into())).await;
         }
@@ -336,6 +374,16 @@ mod tests {
             panic!()
         };
         assert!(raw.contains("still here"));
+    }
+
+    #[tokio::test]
+    async fn sending_too_fast_is_explained() {
+        let (url, _loops) = start(10, Duration::from_secs(30)).await;
+        let mut ws = connect(&url).await;
+        for _ in 0..21 {
+            send(&mut ws, json!({"t": "typing"})).await;
+        }
+        assert_eq!(close_code(&mut ws).await, 4008);
     }
 
     #[tokio::test]
@@ -402,7 +450,10 @@ mod tests {
                                 }
                                 send(&mut ws, json!({"t": "msg", "text": tag})).await;
                             }
-                            "left" => break,
+                            "left" => {
+                                assert!(from.is_some(), "first message lost");
+                                break;
+                            }
                             other => panic!("{other} during a chat"),
                         }
                     }
@@ -423,22 +474,48 @@ mod tests {
         socket.set_recv_buffer_size(4096).unwrap();
         let tcp = socket.connect(addr).await.unwrap();
         let (mut slow, _) = tokio_tungstenite::client_async(&url, tcp).await.unwrap();
-        let mut fast = connect(&url).await;
         let find = json!({"t": "find", "mode": "text"});
-        slow.send(Message::Text(find.to_string().into()))
-            .await
-            .unwrap();
-        send(&mut fast, find).await;
-        next(&mut fast, "matched").await;
-        // 6 MB, more than the kernel and the outbox hold. Within the rate limit for `signal`.
-        for _ in 0..95 {
-            send(
-                &mut fast,
-                json!({"t": "signal", "data": {"x": "x".repeat(64_000)}}),
-            )
-            .await;
+        // No single partner may send enough to get it cut off, so it takes several.
+        for _ in 0..12 {
+            let mut fast = connect(&url).await;
+            slow.send(Message::Text(find.to_string().into()))
+                .await
+                .unwrap();
+            send(&mut fast, find.clone()).await;
+            next(&mut fast, "matched").await;
+            for _ in 0..3 {
+                send(&mut fast, big_signal()).await;
+            }
+            let left = async { next(&mut fast, "left").await };
+            if tokio::time::timeout(Duration::from_millis(300), left)
+                .await
+                .is_ok()
+            {
+                return;
+            }
         }
-        next(&mut fast, "left").await;
+        panic!("still connected");
+    }
+
+    fn big_signal() -> Value {
+        json!({"t": "signal", "data": {"x": "x".repeat(60_000)}})
+    }
+
+    #[tokio::test]
+    async fn a_flood_costs_the_sender_not_the_partner() {
+        let (url, _loops) = start(10, Duration::from_secs(30)).await;
+        let (mut a, mut b) = (connect(&url).await, connect(&url).await);
+        let find = json!({"t": "find", "mode": "text"});
+        send(&mut a, find.clone()).await;
+        send(&mut b, find).await;
+        next(&mut a, "matched").await;
+        next(&mut b, "matched").await;
+        for _ in 0..20 {
+            let frame = Message::Text(big_signal().to_string().into());
+            let _ = a.send(frame).await; // fails once the server has hung up
+        }
+        closed(&mut a).await;
+        next(&mut b, "left").await; // b, which read nothing until now, is still connected
     }
 
     async fn raw(url: &str, request: &[u8]) -> TcpStream {
@@ -509,6 +586,33 @@ mod tests {
             tcp.read_exact(&mut buf).await.unwrap();
             assert_eq!(&buf[9..], status.as_bytes());
         }
+    }
+
+    #[tokio::test]
+    async fn http_connections_per_address_are_capped() {
+        let (url, _loops) = start(1, Duration::from_secs(30)).await;
+        let mut open = Vec::new();
+        for _ in 0..HTTP_PER_WS {
+            open.push(raw(&url, b"").await);
+        }
+        let refused = async |url: &str| {
+            let mut tcp = raw(url, b"").await;
+            let _ = tcp.write_all(b"GET /ice HTTP/1.1\r\nHost: x\r\n\r\n").await;
+            !matches!(tcp.read(&mut [0; 64]).await, Ok(n) if n > 0)
+        };
+        assert!(refused(&url).await);
+        open.clear();
+        sleep(Duration::from_millis(100)).await;
+        assert!(!refused(&url).await);
+    }
+
+    #[tokio::test(start_paused = true)] // skips the wait
+    async fn http_clients_that_never_read_are_cut_off() {
+        let (url, _loops) = start(10, Duration::from_secs(30)).await;
+        let mut tcp = raw(&url, b"").await;
+        // Asks for far more than the socket buffers hold, and doesn't read any of it.
+        let asks = b"GET /ice HTTP/1.1\r\nHost: x\r\n\r\n".repeat(1000);
+        while tcp.write_all(&asks).await.is_ok() {}
     }
 
     #[tokio::test(start_paused = true)] // skips the wait

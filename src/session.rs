@@ -5,6 +5,9 @@ use std::time::Instant;
 use crate::matchmaker::ClientMsg;
 
 const MAX_SMALL_FRAME: usize = 8 * 1024; // everything that isn't `signal`; that gets ws::MAX_FRAME
+/// Less than a connection's outbox holds, or one client could get another cut off for being slow.
+/// Room for a dozen video handshakes at about 12 KB.
+const RELAY_BURST: f64 = 192.0 * 1024.0;
 const MAX_TEXT: usize = 2000;
 const MAX_TAGS: usize = 8;
 const MAX_TAG_LEN: usize = 24;
@@ -28,13 +31,13 @@ impl Bucket {
         }
     }
 
-    fn take(&mut self, now: Instant) -> bool {
+    fn take(&mut self, n: f64, now: Instant) -> bool {
         let refill = now.saturating_duration_since(self.last).as_secs_f64() * self.per_sec;
         self.tokens = (self.tokens + refill).min(self.burst);
         self.last = now;
-        let ok = self.tokens >= 1.0;
+        let ok = self.tokens >= n;
         if ok {
-            self.tokens -= 1.0;
+            self.tokens -= n;
         }
         ok
     }
@@ -43,7 +46,8 @@ impl Bucket {
 pub struct Limits {
     frames: Bucket,
     finds: Bucket,
-    signals: Bucket, // separate: a handshake sends dozens of ICE candidates in a second
+    signals: Bucket, // separate: a video handshake sends up to dozens, and people skip quickly
+    relayed: Bucket, // bytes to the partner
 }
 
 impl Limits {
@@ -51,16 +55,22 @@ impl Limits {
         Limits {
             frames: Bucket::new(20.0, 4.0, now),
             finds: Bucket::new(15.0, 0.5, now),
-            signals: Bucket::new(100.0, 20.0, now),
+            signals: Bucket::new(300.0, 60.0, now),
+            relayed: Bucket::new(RELAY_BURST, 32.0 * 1024.0, now),
         }
+    }
+
+    /// For a frame of `bytes` on its way to the partner.
+    pub fn allow_relay(&mut self, bytes: usize, now: Instant) -> bool {
+        self.relayed.take(bytes as f64, now)
     }
 
     /// `None` is a frame that didn't parse; it still costs a token.
     pub fn allow(&mut self, msg: Option<&ClientMsg>, now: Instant) -> bool {
         match msg {
-            Some(ClientMsg::Signal { .. }) => self.signals.take(now),
-            Some(ClientMsg::Find { .. }) => self.finds.take(now) && self.frames.take(now),
-            _ => self.frames.take(now),
+            Some(ClientMsg::Signal { .. }) => self.signals.take(1.0, now),
+            Some(ClientMsg::Find { .. }) => self.finds.take(1.0, now) && self.frames.take(1.0, now),
+            _ => self.frames.take(1.0, now),
         }
     }
 }

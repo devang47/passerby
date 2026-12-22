@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,7 +17,9 @@ pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trust_proxy: bool) -> IpAddr
     let forwarded = trust_proxy
         .then(|| {
             headers
-                .get("x-forwarded-for")?
+                .get_all("x-forwarded-for")
+                .iter()
+                .next_back()? // some proxies add a line instead of extending the client's
                 .to_str()
                 .ok()?
                 .rsplit(',')
@@ -45,7 +46,7 @@ pub fn accept_key(key: &[u8]) -> String {
 #[derive(Clone)]
 pub struct IpSlots {
     counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
-    max: usize,
+    pub max: usize,
 }
 
 pub struct Slot(IpSlots, IpAddr);
@@ -100,18 +101,16 @@ impl Turn {
 }
 
 /// Body of `GET /ice`, passed straight to `RTCPeerConnection`.
-pub fn ice_servers(turn: Option<&Turn>) -> Value {
-    static NEXT: AtomicU64 = AtomicU64::new(1); // unique usernames, so coturn's per-user quota is per visitor
+pub fn ice_servers(turn: Option<&Turn>, visitor: IpAddr) -> Value {
     let mut servers = vec![json!({"urls": "stun:stun.l.google.com:19302"})];
     if let Some(turn) = turn {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let username = format!(
-            "{}:{}",
-            now + TURN_TTL_SECS,
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
+        // coturn's quota counts what follows the colon, so asking for more logins doesn't get anyone
+        // more relays. Hashed, to keep addresses out of its log.
+        let who = turn.credential(&format!("visitor {visitor}"));
+        let username = format!("{}:{who}", now + TURN_TTL_SECS);
         let credential = turn.credential(&username);
         servers.push(json!({"urls": turn.urls, "username": username, "credential": credential}));
     }
@@ -131,6 +130,8 @@ mod tests {
         assert_eq!(client_ip(peer, &h, true).to_string(), "203.0.113.9");
         h.insert("x-forwarded-for", "2001:db8:1:2:3:4:5:6".parse().unwrap());
         assert_eq!(client_ip(peer, &h, true).to_string(), "2001:db8:1:2::");
+        h.append("x-forwarded-for", "203.0.113.9".parse().unwrap());
+        assert_eq!(client_ip(peer, &h, true).to_string(), "203.0.113.9");
         h.insert("x-forwarded-for", "junk".parse().unwrap());
         assert_eq!(client_ip(peer, &h, true), peer);
     }
@@ -144,6 +145,23 @@ mod tests {
         assert!(slots.take("10.0.0.2".parse().unwrap()).is_some());
         drop(a);
         assert!(slots.take(ip).is_some());
+    }
+
+    #[test]
+    fn turn_quota_is_per_address() {
+        let turn = Turn {
+            urls: vec!["turn:x".into()],
+            secret: "s3cret".into(),
+        };
+        let who = |ip: &str| {
+            let ice = ice_servers(Some(&turn), ip.parse().unwrap());
+            let name = ice["iceServers"][1]["username"].as_str().unwrap();
+            let (expiry, who) = name.split_once(':').unwrap();
+            assert!(expiry.parse::<u64>().unwrap() > TURN_TTL_SECS);
+            who.to_owned()
+        };
+        assert_eq!(who("10.0.0.1"), who("10.0.0.1"));
+        assert_ne!(who("10.0.0.1"), who("10.0.0.2"));
     }
 
     #[test]

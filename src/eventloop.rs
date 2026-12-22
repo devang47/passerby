@@ -24,7 +24,7 @@ use crate::net::Slot;
 use crate::session::{Limits, parse};
 use crate::ws::{self, Decoder, Frame};
 
-const MAX_OUTBOX: usize = 256 * 1024; // room for a few of the largest frames
+const MAX_OUTBOX: usize = 256 * 1024; // more than a partner may send at once, see session.rs
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 const TIMER_SLACK: Duration = Duration::from_millis(50); // lets timers fire in batches
 const ROUND: usize = 256; // events handled before looking at timers and the inbox
@@ -318,6 +318,7 @@ impl Loop {
             _ => None,
         };
         if !conn.limits.allow(msg.as_ref(), now) {
+            self.send(slot, ws::TOO_FAST);
             return false;
         }
         let id = conn.id;
@@ -340,6 +341,11 @@ impl Loop {
         if let Some(to) = conn.partner {
             let mut frame = Vec::with_capacity(128);
             ws::put_json(&mut frame, &relayed);
+            // Counted after encoding, which can make a frame several times longer.
+            if !conn.limits.allow_relay(frame.len(), now) {
+                self.send(slot, ws::TOO_FAST);
+                return false;
+            }
             if loop_of(to) != me {
                 self.loops.inboxes[loop_of(to)].push(Item::Relay {
                     from: id,

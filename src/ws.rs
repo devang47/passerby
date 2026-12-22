@@ -142,6 +142,10 @@ impl Decoder {
         if (h.opcode == CONTINUATION) != self.message.is_some() {
             return Err(());
         }
+        // An empty piece in the middle does nothing but dodge the rate limit, which counts messages.
+        if h.opcode == CONTINUATION && !h.fin && payload.is_empty() {
+            return Err(());
+        }
         if self.message.is_none() && h.fin {
             return Ok(on(whole(h.opcode, payload)?));
         }
@@ -188,6 +192,10 @@ pub fn put_json(out: &mut Vec<u8>, msg: &impl Serialize) {
 
 pub const EMPTY_PING: &[u8] = &[0x80 | PING, 0];
 pub const EMPTY_CLOSE: &[u8] = &[0x80 | CLOSE, 0];
+// Refusals the page explains to its user. It can't see the status of a refused handshake, so even
+// the per-IP cap answers with a close frame.
+pub const TOO_FAST: &[u8] = &[0x80 | CLOSE, 2, 0x0f, 0xa8]; // 4008
+pub const TOO_MANY: &[u8] = &[0x80 | CLOSE, 2, 0x0f, 0xbd]; // 4029
 
 /// `payload` comes from a control frame, so it is at most 125 bytes.
 fn control(opcode: u8, payload: &[u8]) -> Vec<u8> {
@@ -263,10 +271,10 @@ mod tests {
         let huge = "x".repeat(MAX_FRAME); // 64-bit length, and exactly the limit
         let stream = [
             client(0x81, b"hello"),
-            client(0x01, "caf\u{e9}".as_bytes().split_at(4).0), // cut inside a character
-            client(0x89, b"now"),                               // control frame between fragments
-            client(0x00, b""),
-            client(0x80, "caf\u{e9}".as_bytes().split_at(4).1),
+            client(0x01, b"caf"),
+            client(0x89, b"now"),  // control frame between fragments
+            client(0x00, b"\xc3"), // cut inside a character
+            client(0x80, b"\xa9"),
             client(0x81, long.as_bytes()),
             client(0x82, b"\xff\x00"),
             client(0x8a, b""),
@@ -364,9 +372,12 @@ mod tests {
             let mut stream = Vec::new();
             for _ in 0..1 + rand(6) {
                 let first = [0x81, 0x81, 0x01, 0x00, 0x80, 0x82, 0x89, 0x8a][rand(8)];
-                let len = [0, 1, 5, 125, 126, 300][rand(6)];
+                let len = [0, 1, 5, 125, 126, 300][rand(6)].max((first == 0x00) as usize);
                 let text = ["a", "é", "日"][rand(3)].repeat(len);
-                let cut = rand(len + 1); // may fall inside a character
+                let mut cut = rand(len + 1); // may fall inside a character
+                if first == 0x00 {
+                    cut = cut.max(1); // empty, we refuse it and the reference doesn't
+                }
                 stream.extend(client(first, &text.as_bytes()[..cut]));
             }
             for _ in 0..rand(3) {
@@ -442,6 +453,10 @@ mod tests {
             (
                 "invalid UTF-8 in pieces",
                 [client(0x01, b"\xc3"), client(0x80, b"a")].concat(),
+            ),
+            (
+                "empty piece in the middle",
+                [client(0x01, b"a"), client(0x00, b"")].concat(),
             ),
             ("too long", client(0x81, &vec![b'x'; MAX_FRAME + 1])),
             ("too long in total", too_long_in_total),
