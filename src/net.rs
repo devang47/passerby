@@ -3,14 +3,16 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, header};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
+
+use crate::session::Bucket;
 
 /// The address to count connections against.
 pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trust_proxy: bool) -> IpAddr {
@@ -34,6 +36,18 @@ pub fn client_ip(peer: IpAddr, headers: &HeaderMap, trust_proxy: bool) -> IpAddr
     }
 }
 
+/// Whether a handshake comes from our own page. Any website can make its visitors' browsers connect
+/// here, but browsers always say which one it is. Other programs don't, and are let through: they
+/// could claim anything.
+pub fn same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let site = origin.to_str().ok().and_then(|o| o.split_once("://"));
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    matches!((site, host), (Some((_, site)), Some(host)) if site.eq_ignore_ascii_case(host))
+}
+
 /// The handshake answer that proves we speak WebSocket (RFC 6455, 1.3).
 pub fn accept_key(key: &[u8]) -> String {
     let hash = Sha1::new()
@@ -42,11 +56,18 @@ pub fn accept_key(key: &[u8]) -> String {
     BASE64_STANDARD.encode(hash.finalize())
 }
 
-/// Caps simultaneous connections per IP. Dropping the returned slot frees it.
+/// Caps connections per IP: `max` at once, and `2 * max` new ones in a burst, then `max` a minute.
+/// Without the second cap, reconnecting would get around every limit that belongs to a connection.
+/// Dropping the returned slot frees it.
 #[derive(Clone)]
 pub struct IpSlots {
-    counts: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ips: Arc<Mutex<HashMap<IpAddr, Visitor>>>,
     pub max: usize,
+}
+
+struct Visitor {
+    open: usize,
+    new: Bucket,
 }
 
 pub struct Slot(IpSlots, IpAddr);
@@ -54,30 +75,37 @@ pub struct Slot(IpSlots, IpAddr);
 impl IpSlots {
     pub fn new(max: usize) -> Self {
         IpSlots {
-            counts: Arc::default(),
+            ips: Arc::default(),
             max,
         }
     }
 
-    pub fn take(&self, ip: IpAddr) -> Option<Slot> {
-        let mut counts = self.counts.lock().unwrap();
-        let n = counts.entry(ip).or_default();
-        if *n >= self.max {
+    pub fn take(&self, ip: IpAddr, now: Instant) -> Option<Slot> {
+        let mut ips = self.ips.lock().unwrap();
+        if ips.len() == ips.capacity() {
+            // About to grow. Forget whoever left over two minutes ago first, and make enough room
+            // that this doesn't run again soon.
+            ips.retain(|_, v| v.open > 0 || !v.new.is_full(now));
+            let len = ips.len();
+            ips.reserve(len + 1);
+        }
+        let max = self.max as f64;
+        let visitor = ips.entry(ip).or_insert_with(|| Visitor {
+            open: 0,
+            new: Bucket::new(2.0 * max, max / 60.0, now),
+        });
+        if visitor.open >= self.max || !visitor.new.take(1.0, now) {
             return None;
         }
-        *n += 1;
+        visitor.open += 1;
         Some(Slot(self.clone(), ip))
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut counts = self.0.counts.lock().unwrap();
-        if let Some(n) = counts.get_mut(&self.1) {
-            *n -= 1;
-            if *n == 0 {
-                counts.remove(&self.1);
-            }
+        if let Some(visitor) = self.0.ips.lock().unwrap().get_mut(&self.1) {
+            visitor.open -= 1; // the entry stays, or reconnecting would start with a fresh allowance
         }
     }
 }
@@ -120,6 +148,7 @@ pub fn ice_servers(turn: Option<&Turn>, visitor: IpAddr) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn client_ip_rules() {
@@ -139,12 +168,30 @@ mod tests {
     #[test]
     fn slots_cap_and_free() {
         let (slots, ip) = (IpSlots::new(2), "10.0.0.1".parse().unwrap());
-        let a = slots.take(ip).unwrap();
-        let _b = slots.take(ip).unwrap();
-        assert!(slots.take(ip).is_none());
-        assert!(slots.take("10.0.0.2".parse().unwrap()).is_some());
+        let now = Instant::now();
+        let a = slots.take(ip, now).unwrap();
+        let _b = slots.take(ip, now).unwrap();
+        assert!(slots.take(ip, now).is_none());
+        assert!(slots.take("10.0.0.2".parse().unwrap(), now).is_some());
         drop(a);
-        assert!(slots.take(ip).is_some());
+        assert!(slots.take(ip, now).is_some());
+    }
+
+    #[test]
+    fn reconnecting_is_limited_and_forgotten() {
+        let (slots, now) = (IpSlots::new(10), Instant::now());
+        let ip = |n: u32| IpAddr::from(n.to_be_bytes());
+        // Each slot is dropped right away, so only the rate can refuse.
+        assert!((0..20).all(|_| slots.take(ip(1), now).is_some()));
+        assert!(slots.take(ip(1), now).is_none());
+        let later = now + Duration::from_secs(61);
+        assert_eq!((0..99).filter_map(|_| slots.take(ip(1), later)).count(), 10);
+
+        // Addresses that stopped coming don't pile up.
+        for n in 0..100_000 {
+            slots.take(ip(n), now + Duration::from_millis(n as u64 * 100));
+        }
+        assert!(slots.ips.lock().unwrap().len() < 5_000);
     }
 
     #[test]

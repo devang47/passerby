@@ -6,15 +6,17 @@ Random one-to-one video and text chat. One click, one stranger, no account.
 
 The server is a single Rust binary with no database: `axum` serves pages and handshakes, a small `mio` event loop carries the chats. Video goes directly between the two browsers over WebRTC, so the server only introduces people and passes text along. The frontend is plain HTML, CSS and JavaScript with no build step.
 
-- **Matching** looks for a shared interest and language first, then language only after 3 seconds, then anyone after 6. It prefers someone on the same continent.
+- **Matching** looks for a shared interest and language first, then language only after 3 seconds, then anyone after 6. It prefers someone on the same continent. Someone you just left comes last, and someone you reported doesn't come back while you both stay connected.
 - **Video or text-only**, skip to the next person at any time.
-- **Built for abuse**: per-connection rate limits, a per-IP connection cap, strict input checks, and slow or dead clients are cut off.
+- **Built for abuse**: per-connection rate limits, per-IP caps on open and new connections, strict input checks, and slow or dead clients are cut off.
 
 [![20-second tour of Passerby: the app, its benchmarks and its architecture](demo/passerby-short.gif)](demo/passerby-short.mp4)
 
 Click it for the [20-second video with sound](demo/passerby-short.mp4). The numbers are explained in the load-test table below.
 
 ## Run it
+
+Needs Rust 1.88 or newer.
 
 ```
 cargo run        # http://localhost:3000, open it in two tabs
@@ -24,7 +26,7 @@ cargo run        # http://localhost:3000, open it in two tabs
 |---|---|---|
 | `ADDR` | `127.0.0.1:3000` | Listen address, as `ip:port` |
 | `WEB_DIR` | `web` | Frontend files |
-| `MAX_PER_IP` | `10` | Simultaneous connections from one address |
+| `MAX_PER_IP` | `10` | Simultaneous connections from one address. New ones are limited to twice this in a burst, then this many a minute |
 | `TRUST_PROXY` | off | `1` to read the visitor's address from `X-Forwarded-For`. Only behind a proxy that sets it |
 | `TURN_URLS`, `TURN_SECRET` | none | Video relay for strict networks: comma-separated `turn:` URLs and the coturn shared secret |
 
@@ -35,7 +37,7 @@ cargo test                                        # matching, limits, abuse, shu
 cargo build && node tests/e2e/browser.mjs         # real Chrome with a fake camera; Node 22+, CHROME=path if it isn't found
 ```
 
-The browser test makes real video calls, skips 20 times checking for a fresh moving picture each time, checks that Stop releases the camera, and restarts the server mid-session. With `URL=https://your-server RELAY=1` it runs against a deployed copy and allows video only through the relay.
+The browser test makes real video calls, has four people skip through 20 calls checking for a fresh moving picture each time, checks that Stop releases the camera, and restarts the server mid-session. With `URL=https://your-server RELAY=1` it runs against a deployed copy and allows video only through the relay.
 
 ## Load test
 
@@ -139,7 +141,7 @@ There is no database.
 - `src/ws.rs`: WebSocket framing.
 - `src/session.rs`: input checks and rate limits.
 - `src/matchmaker.rs`: the queues and pairs, with no I/O. Loops lock it only to find or leave a partner, never to pass a message.
-- `src/net.rs`: per-IP cap and relay credentials.
+- `src/net.rs`: per-IP caps, the check that a handshake comes from our own page, and relay credentials.
 - `PLAN.md` has the wire protocol and the design decisions.
 
 ## How it would scale to the whole world

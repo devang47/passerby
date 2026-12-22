@@ -11,6 +11,7 @@ services:
     environment:
       ADDR: 127.0.0.1:3000 # only reachable through Caddy
       TRUST_PROXY: "1"
+      MAX_PER_IP: ${MAX_PER_IP:-}
       TURN_SECRET: ${TURN_SECRET:?set it in .env}
       TURN_URLS: turn:${DOMAIN:?set it in .env}:3478?transport=udp,turn:${DOMAIN}:3478?transport=tcp
     ulimits: { nofile: 1048576 }
