@@ -1,12 +1,14 @@
 //! Wire types and the matchmaker: plain data in, notes to clients out. It does no I/O; the event
 //! loops share it behind a mutex and deliver the notes.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 pub type Id = u64;
+
+const LOOSEN: Duration = Duration::from_secs(3); // when the interest test is dropped
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -67,10 +69,19 @@ pub struct Note {
 
 struct Waiter {
     id: Id,
-    interests: Vec<String>,
+    interests: Vec<String>, // never contains ""
     lang: String,
     region: String,
     since: Instant,
+}
+
+/// Everyone waiting in one mode, by arrival number.
+#[derive(Default)]
+struct Queue {
+    waiters: BTreeMap<u64, Waiter>,
+    /// Arrival numbers per interest, in order; "" lists those without any. Always short: people who
+    /// share an interest and are still waiting must all speak different languages.
+    by_tag: HashMap<String, Vec<u64>>,
 }
 
 // ponytail: one lock for all matching; shard by mode/language if it saturates a core.
@@ -79,7 +90,9 @@ pub struct Hub {
     pub notes: Vec<Note>, // in the order to deliver them
     online: usize,
     partner: HashMap<Id, Id>,
-    waiting: [VecDeque<Waiter>; 2], // indexed by Mode
+    waiting: [Queue; 2],             // indexed by Mode
+    place: HashMap<Id, (Mode, u64)>, // in `waiting`
+    arrivals: u64,
     reports: u64,
 }
 
@@ -95,11 +108,24 @@ impl Hub {
     }
 
     /// Re-run matching for everyone waiting, so constraints loosen as people wait.
-    // ponytail: O(queue²) per tick. Fine while queues stay short (after 6 s anyone matches); index by interest if not.
+    /// Whoever has waited under 3 s was already compared, under the same rule, with everyone behind
+    /// them when those arrived. So only people past 3 s can have become a match.
     pub fn tick(&mut self, now: Instant) {
         for mode in [Mode::Video, Mode::Text] {
-            for w in std::mem::take(&mut self.waiting[mode as usize]) {
-                self.enqueue(w, mode, now);
+            let queue = &self.waiting[mode as usize];
+            if queue.loosened(u64::MAX, now).next().is_none() {
+                continue;
+            }
+            for n in queue.waiters.keys().copied().collect::<Vec<_>>() {
+                let queue = &self.waiting[mode as usize];
+                let Some(me) = queue.waiters.get(&n) else {
+                    continue; // matched by now
+                };
+                if let Some(other) = queue.best([queue.loosened(n, now)], me, now) {
+                    let me = self.remove(mode, n);
+                    let other = self.remove(mode, other);
+                    self.pair(me, other);
+                }
             }
         }
     }
@@ -140,13 +166,32 @@ impl Hub {
 
     fn enqueue(&mut self, me: Waiter, mode: Mode, now: Instant) {
         let queue = &mut self.waiting[mode as usize];
-        match pick(queue, &me, now) {
-            Some(i) => {
-                let other = queue.remove(i).expect("pick returns a valid index");
-                self.pair(me, other);
-            }
-            None => queue.push_back(me),
+        if let Some(n) = queue.pick(&me, now) {
+            let other = self.remove(mode, n);
+            return self.pair(me, other);
         }
+        self.arrivals += 1;
+        self.place.insert(me.id, (mode, self.arrivals));
+        for tag in tags(&me) {
+            let list = queue.by_tag.entry(tag.to_owned()).or_default();
+            list.push(self.arrivals);
+        }
+        queue.waiters.insert(self.arrivals, me);
+    }
+
+    fn remove(&mut self, mode: Mode, n: u64) -> Waiter {
+        let queue = &mut self.waiting[mode as usize];
+        let w = queue.waiters.remove(&n).expect("is waiting");
+        for tag in tags(&w) {
+            if let Some(list) = queue.by_tag.get_mut(tag) {
+                list.retain(|m| *m != n);
+                if list.is_empty() {
+                    queue.by_tag.remove(tag);
+                }
+            }
+        }
+        self.place.remove(&w.id);
+        w
     }
 
     fn pair(&mut self, a: Waiter, b: Waiter) {
@@ -176,8 +221,8 @@ impl Hub {
             self.tell(other, ServerMsg::Left);
             return; // paired clients are never also queued
         }
-        for queue in &mut self.waiting {
-            queue.retain(|w| w.id != id);
+        if let Some(&(mode, n)) = self.place.get(&id) {
+            self.remove(mode, n);
         }
     }
 
@@ -190,28 +235,81 @@ impl Hub {
     }
 }
 
-/// Oldest acceptable waiter, preferring one in the same region.
-fn pick(queue: &VecDeque<Waiter>, me: &Waiter, now: Instant) -> Option<usize> {
-    let mut first = None;
-    for (i, w) in queue.iter().enumerate() {
-        if acceptable(w, me, now.saturating_duration_since(w.since)) {
-            if same_region(w, me) {
-                return Some(i);
-            }
-            first.get_or_insert(i);
+/// What a waiter is indexed under.
+fn tags(w: &Waiter) -> impl Iterator<Item = &str> {
+    let none = w.interests.is_empty().then_some("");
+    w.interests.iter().map(String::as_str).chain(none)
+}
+
+impl Queue {
+    /// Oldest acceptable waiter, preferring one in the same region.
+    fn pick(&self, me: &Waiter, now: Instant) -> Option<u64> {
+        if me.interests.is_empty() {
+            // ponytail: scans the whole queue; index by language and region if this shows up.
+            return self.best([self.waiters.iter().map(|(n, w)| (*n, w))], me, now);
         }
+        let list = |tag: &str| {
+            self.by_tag
+                .get(tag)
+                .into_iter()
+                .flatten()
+                .map(|n| (*n, &self.waiters[n]))
+        };
+        let lists = tags(me).chain([""]).map(list);
+        let strict = self.best(lists, me, now);
+        let loose = self.best([self.loosened(u64::MAX, now)], me, now);
+        let finalists = [strict, loose].into_iter().flatten();
+        self.best(
+            finalists.map(|n| [(n, &self.waiters[&n])].into_iter()),
+            me,
+            now,
+        )
     }
-    first
+
+    /// Those past 3 s, who no longer insist on a shared interest, and arrived before number `end`.
+    fn loosened(&self, end: u64, now: Instant) -> impl Iterator<Item = (u64, &Waiter)> {
+        self.waiters
+            .range(..end)
+            .take_while(move |(_, w)| now.saturating_duration_since(w.since) >= LOOSEN)
+            .map(|(n, w)| (*n, w))
+    }
+
+    /// Oldest acceptable waiter from lists that are each in order, preferring one in the same region.
+    fn best<'a, L: Iterator<Item = (u64, &'a Waiter)>>(
+        &self,
+        lists: impl IntoIterator<Item = L>,
+        me: &Waiter,
+        now: Instant,
+    ) -> Option<u64> {
+        let mut best = None;
+        for list in lists {
+            for (n, w) in list {
+                if acceptable(w, me, now.saturating_duration_since(w.since)) {
+                    let near = same_region(w, me);
+                    let found = Some((!near, n)); // orders near before far, then by arrival
+                    if best.is_none() || found < best {
+                        best = found;
+                    }
+                    if near {
+                        break;
+                    }
+                }
+            }
+        }
+        best.map(|(_, n)| n)
+    }
 }
 
 /// Constraints loosen with how long the waiter has been queued. See PLAN.md, "Matching rule".
 fn acceptable(a: &Waiter, b: &Waiter, waited: Duration) -> bool {
     let lang = a.lang.is_empty() || b.lang.is_empty() || a.lang == b.lang;
-    let interest = a.interests.is_empty()
-        || b.interests.is_empty()
-        || a.interests.iter().any(|t| b.interests.contains(t));
+    let interest = || {
+        a.interests.is_empty()
+            || b.interests.is_empty()
+            || a.interests.iter().any(|t| b.interests.contains(t))
+    };
     match waited.as_secs() {
-        0..3 => lang && interest,
+        0..3 => lang && interest(),
         3..6 => lang,
         _ => true,
     }
@@ -219,8 +317,7 @@ fn acceptable(a: &Waiter, b: &Waiter, waited: Duration) -> bool {
 
 /// "Europe/Paris" and "Europe/Rome" count as the same region.
 fn same_region(a: &Waiter, b: &Waiter) -> bool {
-    let continent = |r: &str| r.split('/').next().unwrap_or("").to_owned();
-    !a.region.is_empty() && continent(&a.region) == continent(&b.region)
+    !a.region.is_empty() && a.region.split('/').next() == b.region.split('/').next()
 }
 
 #[cfg(test)]
@@ -360,6 +457,103 @@ mod tests {
         hub.tick(now + Duration::from_secs(6));
         assert_eq!(inbox(&mut hub, 3).len(), 1);
         assert_eq!(inbox(&mut hub, 4).len(), 1);
+    }
+
+    /// The matching rule without any index: compare with everyone, oldest first, every time.
+    #[derive(Default)]
+    struct Simple(Vec<Waiter>, Vec<(Id, Id)>);
+
+    impl Simple {
+        fn enqueue(&mut self, me: Waiter, now: Instant) {
+            let fits = |w: &&Waiter| acceptable(w, &me, now.saturating_duration_since(w.since));
+            let mut near = self.0.iter().filter(fits).filter(|w| same_region(w, &me));
+            match near.next().or(self.0.iter().find(fits)).map(|w| w.id) {
+                Some(other) => {
+                    self.0.retain(|w| w.id != other);
+                    self.1.push((me.id, other));
+                }
+                None => self.0.push(me),
+            }
+        }
+    }
+
+    #[test]
+    fn index_changes_nothing() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut rand = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        let (mut hub, mut simple, mut now) = (Hub::default(), Simple::default(), Instant::now());
+        let (mut pairs, mut longest) = (0, 0);
+        for step in 0..20_000 {
+            now += Duration::from_millis(rand(40) as u64);
+            match rand(50) {
+                0 => {
+                    hub.tick(now);
+                    for w in std::mem::take(&mut simple.0) {
+                        simple.enqueue(w, now);
+                    }
+                }
+                1..5 if !simple.0.is_empty() => {
+                    let id = simple.0.remove(rand(simple.0.len())).id;
+                    hub.gone(id);
+                }
+                _ => {
+                    let waiter = |tags: Vec<usize>, lang: usize, region: usize| Waiter {
+                        id: step,
+                        interests: tags.iter().map(|t| t.to_string()).collect(),
+                        lang: ["", "en", "es", "hi", "pt", "fr", "de", "ru"][lang].into(),
+                        region: ["", "Asia/Tokyo", "Asia/Dubai", "Europe/Rome"][region].into(),
+                        since: now,
+                    };
+                    let mut tags: Vec<_> = (0..rand(12).min(3)).map(|_| rand(3000)).collect();
+                    tags.dedup();
+                    let (lang, region) = (rand(8).max(rand(2)), rand(4));
+                    let w = waiter(tags.clone(), lang, region);
+                    let msg = ClientMsg::Find {
+                        mode: Mode::Text,
+                        interests: w.interests.clone(),
+                        lang: w.lang.clone(),
+                        region: w.region.clone(),
+                    };
+                    simple.enqueue(w, now);
+                    hub.client(step, msg, now);
+                }
+            }
+            let got: Vec<_> = hub
+                .notes
+                .drain(..)
+                .filter(|n| {
+                    matches!(
+                        n.msg,
+                        ServerMsg::Matched {
+                            initiator: true,
+                            ..
+                        }
+                    )
+                })
+                .map(|n| (n.to, n.partner.unwrap()))
+                .collect();
+            assert_eq!(got, std::mem::take(&mut simple.1), "step {step}");
+            let queue = &hub.waiting[Mode::Text as usize];
+            assert!(
+                queue
+                    .waiters
+                    .values()
+                    .map(|w| w.id)
+                    .eq(simple.0.iter().map(|w| w.id))
+            );
+            assert_eq!(hub.place.len(), simple.0.len());
+            pairs += got.len();
+            longest = longest.max(simple.0.len());
+        }
+        assert!(
+            pairs > 3_000 && longest > 30,
+            "{pairs} pairs, {longest} waiting"
+        );
     }
 
     #[test]

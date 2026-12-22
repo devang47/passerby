@@ -4,7 +4,9 @@
 //!   cargo run --release --example loadtest -- 127.0.0.1:3000 1000 60 [prefs]
 //!                                             server         users seconds
 //!
-//! `prefs` gives users random interests and languages, so waits include the deliberate 3-6 s holdout.
+//! `prefs` gives users two interests each (of 20,000, some far more popular than others), a language
+//! and a region, so waits include the deliberate 3-6 s holdout. RATE is new connections per second,
+//! 5000 unless set; RATE=100000 is everyone coming back at once after a restart.
 //! The server needs MAX_PER_IP raised, since every user comes from this machine.
 
 use std::net::SocketAddr;
@@ -18,7 +20,6 @@ use tokio::net::TcpSocket;
 use tokio::time::{interval, sleep, sleep_until};
 use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
-const CONNECTS_PER_SEC: u64 = 5000;
 const USERS_PER_SOURCE_IP: usize = 5_000; // of ~28k ports; fuller, and finding a free one eats the CPU
 
 struct Stats {
@@ -28,6 +29,7 @@ struct Stats {
     dropped: AtomicUsize,
     matches: Histogram,
     relays: Histogram,
+    waiting: AtomicUsize,
 }
 
 /// Counts per 100 µs up to 10 s; anything longer lands in the last bucket.
@@ -110,9 +112,13 @@ async fn user(i: usize, server: SocketAddr, prefs: bool, stats: Arc<Stats>) {
     stats.online.fetch_add(1, Relaxed);
 
     let find = if prefs {
-        let tags: Vec<_> = (0..rand(&mut seed, 4)).map(|_| format!("tag{}", rand(&mut seed, 50))).collect();
-        let lang = ["en", "en", "es", "hi", ""][rand(&mut seed, 5) as usize];
-        json!({"t": "find", "mode": "text", "interests": tags, "lang": lang, "region": "Europe/Paris"})
+        let tag =
+            |seed: &mut _| 20_000f64.powf(rand(seed, 1 << 30) as f64 / (1u64 << 30) as f64) as u64;
+        let tags = [tag(&mut seed), tag(&mut seed)].map(|t| format!("tag{t}"));
+        let lang = ["en", "en", "en", "es", "es", "hi", "pt", "fr", "de", "ru"]
+            [rand(&mut seed, 10) as usize];
+        let region = ["Europe/Paris", "America/Lima", "Asia/Kolkata"][rand(&mut seed, 3) as usize];
+        json!({"t": "find", "mode": "text", "interests": tags, "lang": lang, "region": region})
     } else {
         json!({"t": "find", "mode": "text"})
     }
@@ -123,6 +129,7 @@ async fn user(i: usize, server: SocketAddr, prefs: bool, stats: Arc<Stats>) {
         if ws.send(Message::Text(find.clone().into())).await.is_err() {
             break;
         }
+        stats.waiting.fetch_add(1, Relaxed);
         let mut until = None;
         let mut talk = interval(Duration::from_secs(5));
         loop {
@@ -133,6 +140,7 @@ async fn user(i: usize, server: SocketAddr, prefs: bool, stats: Arc<Stats>) {
                         match v["t"].as_str() {
                             Some("matched") => {
                                 stats.matches.add(asked.elapsed());
+                                stats.waiting.fetch_sub(1, Relaxed);
                                 // Only one side ends the chat; the other gets `left`.
                                 let secs = if v["initiator"] == true { 20 + rand(&mut seed, 20) } else { 3600 };
                                 until = Some(tokio::time::Instant::now() + Duration::from_secs(secs));
@@ -186,11 +194,13 @@ async fn main() {
         dropped: AtomicUsize::new(0),
         matches: Histogram::new(),
         relays: Histogram::new(),
+        waiting: AtomicUsize::new(0),
     });
 
+    let rate: usize = std::env::var("RATE").map_or(5000, |r| r.parse().unwrap());
     let mut ramp = interval(Duration::from_millis(10));
     for i in 0..users {
-        if i % (CONNECTS_PER_SEC as usize / 100) == 0 {
+        if i % (rate / 100).max(1) == 0 {
             ramp.tick().await;
         }
         tokio::spawn(user(i, server, prefs, stats.clone()));
@@ -202,6 +212,8 @@ async fn main() {
         sleep(Duration::from_millis(50)).await;
     }
     sleep(Duration::from_secs(3)).await;
+    // What the reset would otherwise hide.
+    stats.matches.report("arriving");
     stats.matches.reset();
     stats.relays.reset();
     println!("steady at {:.1}s", stats.start.elapsed().as_secs_f64());
@@ -209,10 +221,11 @@ async fn main() {
     sleep(Duration::from_secs(secs)).await;
     let cpu = (cpu_seconds() - cpu) / secs as f64;
     println!(
-        "users={} failed={} dropped={} seconds={secs} prefs={prefs} tester_cpu={cpu:.1}cores",
+        "users={} failed={} dropped={} still_waiting={} seconds={secs} prefs={prefs} tester_cpu={cpu:.1}cores",
         stats.online.load(Relaxed),
         stats.failed.load(Relaxed),
-        stats.dropped.load(Relaxed)
+        stats.dropped.load(Relaxed),
+        stats.waiting.load(Relaxed),
     );
     stats.matches.report("match");
     stats.relays.report("message");
