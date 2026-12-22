@@ -1,0 +1,51 @@
+# The whole deployment for one Linux server. Copy .env.example to .env, fill it in, then:
+#   docker compose up -d --build
+# Everything uses host networking: visitors keep their real IP (the per-IP cap needs it), and TURN
+# doesn't have thousands of ports proxied one by one.
+name: passerby
+services:
+  app:
+    build: ..
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      ADDR: 127.0.0.1:3000 # only reachable through Caddy
+      TRUST_PROXY: "1"
+      TURN_SECRET: ${TURN_SECRET:?set it in .env}
+      TURN_URLS: turn:${DOMAIN:?set it in .env}:3478?transport=udp,turn:${DOMAIN}:3478?transport=tcp
+    ulimits: { nofile: 1048576 }
+    cap_drop: [ALL]
+    read_only: true
+
+  caddy:
+    image: caddy:2-alpine
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      DOMAIN: ${DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data # certificates
+    ulimits: { nofile: 1048576 }
+
+  turn:
+    image: coturn/coturn:4-alpine
+    network_mode: host
+    restart: unless-stopped
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+    environment:
+      DOMAIN: ${DOMAIN}
+      TURN_SECRET: ${TURN_SECRET}
+      PUBLIC_IP: ${PUBLIC_IP:?set it in .env}
+    # Pin the relay to the address this server uses for the internet. Left alone, coturn also picks
+    # Docker's bridge address, and the calls that land on it never connect.
+    entrypoint: [sh, -c]
+    command:
+      - |
+        ip=$$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+        exec turnserver -c /etc/coturn/turnserver.conf --relay-ip="$$ip" --external-ip="$$PUBLIC_IP/$$ip" \
+          --realm="$$DOMAIN" --static-auth-secret="$$TURN_SECRET"
+
+volumes:
+  caddy:

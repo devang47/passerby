@@ -1,0 +1,6 @@
+{$DOMAIN} {
+	encode
+	# Caddy gets the HTTPS certificate itself, and replaces any X-Forwarded-For a visitor sends.
+	reverse_proxy 127.0.0.1:3000
+	header Strict-Transport-Security "max-age=31536000"
+}
