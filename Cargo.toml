@@ -1,0 +1,26 @@
+[package]
+name = "passerby"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = { version = "0.8.9", features = ["ws"] }
+base64 = "0.23.1"
+hmac = "0.13.0"
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["service", "tokio"] }
+mio = { version = "1.2.6", features = ["net", "os-poll"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha1 = "0.11.0"
+slab = "0.4.12"
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal"] }
+tower-http = { version = "0.7.1", features = ["fs"] }
+
+[profile.release]
+panic = "abort" # a loop thread that died alone would take its share of users down in silence
+
+[dev-dependencies]
+futures-util = "0.3.34"
+tokio = { version = "1.54.2", features = ["test-util"] }
+tokio-tungstenite = "0.30.0"

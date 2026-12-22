@@ -1,0 +1,15 @@
+{$DOMAIN} {
+	# To keep strangers out, uncomment this with a key of your own, then: docker compose restart caddy
+	# Whoever opens https://your-domain/?key=change-me gets in, and stays in for 30 days.
+	# (Not basic_auth: Safari may not send the password along with WebSockets.)
+	# @invited query key=change-me
+	# header @invited Set-Cookie "key=change-me; Path=/; Max-Age=2592000; Secure; HttpOnly; SameSite=Lax"
+	# redir @invited /
+	# @stranger not header Cookie *key=change-me*
+	# respond @stranger "This is a private demo." 403
+
+	encode
+	# Caddy gets the HTTPS certificate itself, and replaces any X-Forwarded-For a visitor sends.
+	reverse_proxy 127.0.0.1:3000
+	header Strict-Transport-Security "max-age=31536000"
+}

@@ -1,0 +1,431 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Passerby demo video</title>
+<!-- Every frame is a pure function of time: seek(t). render.mjs captures it. Open with ?play to watch live.
+     Serve the repo root (python3 -m http.server), because the app itself runs in the frames below. -->
+<style>
+  :root { --bg:#0f1014; --surface:#181a20; --raised:#22252d; --line:#2c303a; --text:#eceef2; --muted:#a3a9b6; --accent:#ffd24a; --bad:#ff7a6e; }
+  * { box-sizing:border-box; margin:0; }
+  body { width:1920px; height:1080px; overflow:hidden; background:var(--bg); color:var(--text); font-family:system-ui,-apple-system,sans-serif; -webkit-font-smoothing:antialiased; }
+  .scene, .abs, canvas.full { position:absolute; }
+  .scene, canvas.full { inset:0; }
+  h2 { font-size:76px; line-height:1.04; letter-spacing:-0.035em; font-weight:700; }
+  .sub { font-size:32px; line-height:1.4; color:var(--muted); }
+  .center { left:0; right:0; text-align:center; }
+  .win { position:absolute; overflow:hidden; border-radius:24px; border:1.5px solid var(--line); background:var(--bg); }
+  .win iframe { border:0; display:block; transform-origin:0 0; }
+  .chip { display:inline-block; font-size:28px; padding:8px 18px; border-radius:12px; background:var(--raised); margin-right:10px; }
+  .dot { position:absolute; border-radius:50%; }
+  .num { font-variant-numeric:tabular-nums; letter-spacing:-0.04em; font-weight:700; }
+  .note { left:110px; right:110px; bottom:52px; font-size:26px; color:var(--muted); }
+  .node { position:absolute; border:1.5px solid var(--line); border-radius:20px; background:var(--surface); padding:22px 28px; font-size:32px; font-weight:650; }
+  .node small { display:block; font-size:26px; font-weight:400; color:var(--muted); margin-top:4px; }
+  code { font-family:ui-monospace,Menlo,monospace; }
+</style>
+<body>
+<canvas class="full" id="bg" width="1920" height="1080"></canvas>
+
+<div class="scene" id="s4">
+  <div class="abs" id="s4a" style="left:90px;top:330px;width:400px"><h2 style="font-size:60px">The app: random chat.</h2><p class="sub" style="margin-top:24px">Pair two strangers, carry their messages, set up their video call. The hard part is doing it for everyone at once.</p></div>
+  <div class="win" id="w-chat" style="left:530px;top:122px;width:1318px;height:824px"><iframe src="../web/index.html?demo" width="1000" height="625" style="transform:scale(1.318)"></iframe></div>
+</div>
+
+<div class="scene" id="s6">
+  <h2 class="abs" style="left:110px;top:110px">No client can hurt the others.</h2>
+  <div id="cards"></div>
+  <p class="abs note">Each of these limits has a test that attacks it.</p>
+</div>
+
+<div class="scene" id="s7">
+  <h2 class="abs center" style="top:80px" id="s7a">Video skips the server.</h2>
+  <h2 class="abs center" style="top:80px" id="s7b">Blocked network? It takes the relay.</h2>
+  <div class="node" style="left:150px;top:270px;width:300px;text-align:center">You<small>browser</small></div>
+  <div class="node" style="left:1470px;top:270px;width:300px;text-align:center">Stranger<small>browser</small></div>
+  <div class="node" id="n-relay" style="left:800px;top:500px;width:320px;text-align:center">Relay<small>coturn, only if needed</small></div>
+  <div class="abs" id="n-app" style="left:330px;top:690px;width:1260px;height:280px;border:1.5px solid var(--line);border-radius:28px;background:#13151a">
+    <p class="abs" style="left:32px;top:20px;font-size:30px;color:var(--muted)">One Rust process, no database</p>
+    <div class="node" style="left:32px;top:90px;width:340px;height:150px">Web server<small>pages and handshakes</small></div>
+    <div class="node" style="left:460px;top:90px;width:340px;height:150px">Event loops<small>one thread per core</small></div>
+    <div class="node" style="left:888px;top:90px;width:340px;height:150px">Matchmaker<small>in memory</small></div>
+  </div>
+  <canvas class="full" id="net" width="1920" height="1080"></canvas>
+</div>
+
+<div class="scene" id="loops">
+  <h2 class="abs center" id="la" style="top:70px">Version one: everything through the matchmaker</h2>
+  <h2 class="abs center" id="lb" style="top:70px">Version two: partners talk directly</h2>
+  <p class="abs center sub" id="lc" style="top:168px">A task and buffers for every connection</p>
+  <p class="abs center sub" id="ld" style="top:168px">One event loop per core. Idle connections hold no buffers.</p>
+  <canvas class="full" id="lcv" width="1920" height="1080"></canvas>
+  <div class="abs center num" id="lnum" style="top:965px;font-size:50px;letter-spacing:-.02em"></div>
+</div>
+
+<div class="scene" id="index">
+  <h2 class="abs" style="left:110px;top:80px">The bottleneck: one lock, held too long.</h2>
+  <div class="abs" id="ia" style="left:110px;top:220px;width:800px"><p style="font-size:40px;font-weight:650">Before: everyone against everyone</p><p class="sub">Every second, while all event loops wait</p></div>
+  <div class="abs" id="ib" style="left:1010px;top:220px;width:800px"><p style="font-size:40px;font-weight:650">Now: look up who shares an interest</p><p class="sub">Only people past 3 seconds are compared again</p></div>
+  <canvas class="full" id="icv" width="1920" height="1080"></canvas>
+  <div class="abs num" id="ina" style="left:110px;top:840px;font-size:96px;line-height:1"></div>
+  <div class="abs num" id="inb" style="left:1010px;top:840px;font-size:96px;line-height:1;color:var(--accent)">under 0.01 ms</div>
+  <p class="abs note">One pass with 10,000 people waiting, 8 interests each, matchmaker alone. A test checks that both versions pair the same people.</p>
+</div>
+
+<div class="scene" id="fuzz">
+  <h2 class="abs" style="left:110px;top:80px">My own WebSocket parser, attacked.</h2>
+  <p class="abs sub" id="fs" style="left:110px;top:180px">Random damage to message streams, read by mine and by an established library.</p>
+  <canvas class="full" id="fcv" width="1920" height="1080"></canvas>
+  <div class="abs" id="fn" style="left:110px;top:800px"><p class="num" id="fnum" style="font-size:130px;line-height:1"></p><p class="sub" style="font-size:36px;margin-top:8px">damaged streams, no unexplained difference</p></div>
+  <div class="abs" id="fm" style="left:1200px;top:800px"><p class="num" style="font-size:130px;line-height:1">0.4 KB</p><p class="sub" style="font-size:36px;margin-top:8px">of server memory per person online</p></div>
+</div>
+
+<div class="scene" id="s8">
+  <canvas class="full" id="crowd" width="1920" height="1080"></canvas>
+  <div class="abs" style="left:110px;top:90px"><p class="num" id="count" style="font-size:230px;line-height:1"></p>
+    <h2 style="font-size:56px;margin-top:12px">people chatting at once, on two CPU cores</h2></div>
+  <div id="levels"></div>
+  <p class="abs note">Load test with simulated text chats, server on 2 cores of an Apple M4 laptop. Real internet delay comes on top.</p>
+</div>
+
+<div class="scene" id="s8b">
+  <h2 class="abs" style="left:110px;top:90px">300,000 online. Nobody dropped.</h2>
+  <div id="stats"></div>
+  <p class="abs note">One run of 300,000 simulated users. The slowest 1% took 11 ms here, and varies a lot between runs.</p>
+</div>
+
+<div class="scene" id="s9">
+  <h2 class="abs" style="left:110px;top:90px">Measured, changed, measured again.</h2>
+  <div id="bars"></div>
+  <p class="abs note">Each measured with 100,000 simulated users. Bars to scale within each pair.</p>
+</div>
+
+<div class="scene" id="s10">
+  <div class="abs center" style="top:560px"><h2 style="font-size:130px">Passerby</h2>
+    <p class="sub" style="font-size:40px;margin-top:20px">300,000 people on two cores. One Rust binary, no database.</p>
+    <p style="margin-top:56px;font-size:38px"><code id="cmd" style="background:var(--surface);border:1.5px solid var(--line);border-radius:16px;padding:18px 30px;display:inline-block;min-width:330px;text-align:left"></code></p></div>
+</div>
+
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const DURATION = 84, W = 1920, H = 1080, ACCENT = '#ffd24a', TEXT = '#eceef2', MUTED = '#a3a9b6', BAD = '#ff7a6e', LINE = '#2c303a';
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+const prog = (t, a, b) => clamp((t - a) / (b - a));
+const out = (x) => 1 - (1 - x) ** 4;                                   // arrivals
+const inOut = (x) => x < 0.5 ? 4 * x ** 3 : 1 - (-2 * x + 2) ** 3 / 2; // moves
+const lerp = (a, b, x) => a + (b - a) * x;
+const show = (el, a, y = 0, s = 1) => { el.style.opacity = a; el.style.transform = `translateY(${y}px) scale(${s})`; };
+const rise = (el, t, at, d = 0.7) => { const x = out(prog(t, at, at + d)); show(el, x, (1 - x) * 36); };
+const rnd = (n) => { const x = Math.sin(n * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); };
+
+// ---------- scenes: [id, start, end] ----------
+const SCENES = [['s8', 0, 6.5], ['s8b', 6.5, 11], ['s4', 11, 19.5], ['s7', 19.5, 29.5], ['loops', 29.5, 42.5],
+  ['index', 42.5, 53.5], ['fuzz', 53.5, 61], ['s6', 61, 69.5], ['s9', 69.5, 78], ['s10', 78, 84]];
+
+// ---------- the real app, driven from outside ----------
+const WIN = {};
+function setup(id) {
+  const box = $(id), frame = box.querySelector('iframe'), w = frame.contentWindow, d = w.document;
+  const css = d.createElement('style');
+  css.textContent = `*{animation:none!important;transition:none!important;scrollbar-width:none}
+    .stage canvas.r{position:absolute;inset:0;width:100%;height:100%} #remote{visibility:hidden}
+    #local{visibility:hidden} .stage canvas.l{position:absolute;right:12px;bottom:12px;border-radius:12px;border:2px solid rgb(255 255 255/.25)}`;
+  d.head.append(css);
+  const r = d.createElement('canvas'), l = d.createElement('canvas');
+  r.className = 'r'; l.className = 'l';
+  d.querySelector('.placeholder').before(r);
+  d.querySelector('.media').before(l);
+  w.eval(`window.__set = (s) => {
+    $('home').hidden = !!s.state; $('chat').hidden = !s.state;
+    if (!s.state) { tags = s.tags || []; renderTags(); $('tag-input').value = s.typing || ''; $('lang').value = 'en'; return; }
+    $('chat').dataset.mode = mode = s.mode; setState(s.state, s.status); $('demo').hidden = true;
+    if (s.stage) $('stage-status').textContent = s.stage;
+    if (s.live) $('chat').dataset.live = ''; else delete $('chat').dataset.live;
+    $('log').replaceChildren(); $('typing').hidden = !s.theyType; $('text').value = s.draft || '';
+    $('online').textContent = s.online || ''; if (s.next) $('next').textContent = s.next;
+    for (const m of s.msgs || []) { addLine(m.cls, m.text); const e = $('log').lastChild, a = m.a;
+      e.style.opacity = a; e.style.transform = 'translateY(' + (1 - a) * 14 + 'px) scale(' + (0.94 + 0.06 * a) + ')'; }
+    document.querySelector('.pulse').style.cssText = 'transform:scale(' + (1 + 0.8 * s.pulse) + ');opacity:' + (1 - 0.65 * s.pulse);
+  }`);
+  WIN[id] = { box, w, d, r, l, scale: parseFloat((frame.style.transform.match(/[\d.]+/) || [1])[0]) };
+}
+const typed = (s, t, a, perChar = 0.07) => s.slice(0, Math.floor(clamp((t - a) / perChar, 0, s.length)));
+const pulse = (t) => (1 - Math.cos(t * Math.PI * 2 / 1.2)) / 2;
+const msgs = (list, t) => list.filter((m) => t >= m[0]).map(([a, cls, text]) => ({ cls: 'msg ' + cls, text, a: out(prog(t, a, a + 0.3)) }));
+
+// ---------- illustrated people ----------
+const PEOPLE = {
+  you: { wall: ['#2d3a45', '#1c262e'], skin: '#c98f68', shade: '#b27a55', hair: '#2a1c16', shirt: '#d8a63a', style: 'short', prop: 'guitar' },
+  mia: { wall: ['#5b4a6b', '#372c47'], skin: '#e6b594', shade: '#d09b79', hair: '#6d3521', shirt: '#3f7f78', style: 'long', prop: 'lamp' },
+};
+function person(cv, name, t, talking) {
+  const cw = cv.clientWidth || 1, ch = cv.clientHeight || 1;
+  if (cv.width !== cw * 2 || cv.height !== ch * 2) { cv.width = cw * 2; cv.height = ch * 2; }
+  const c = cv.getContext('2d'), P = PEOPLE[name], w = cv.width, h = cv.height, u = Math.min(h, w * 1.05) / 100, k = rnd(name.length + name.charCodeAt(0)) * 9;
+  const blob = (x, y, rx, ry, f, rot = 0) => { c.fillStyle = f; c.beginPath(); c.ellipse(x, y, rx, ry, rot, 0, 7); c.fill(); };
+  const rr = (x, y, ww, hh, r, f) => { c.fillStyle = f; c.beginPath(); c.roundRect(x, y, ww, hh, r); c.fill(); };
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  const g = c.createLinearGradient(0, 0, w, h); g.addColorStop(0, P.wall[0]); g.addColorStop(1, P.wall[1]); c.fillStyle = g; c.fillRect(0, 0, w, h);
+  c.save(); c.translate(w / 2, h);
+  if (P.prop === 'guitar') { c.save(); c.translate(38 * u, -44 * u); c.rotate(0.12); rr(-1.6 * u, -46 * u, 3.2 * u, 40 * u, u, '#6b4527'); blob(0, 0, 10 * u, 10 * u, '#b8743a'); blob(0, 14 * u, 13 * u, 12 * u, '#b8743a'); blob(0, 5 * u, 3.6 * u, 3.6 * u, '#3b2413'); c.restore(); }
+  if (P.prop === 'lamp') { blob(-46 * u, -70 * u, 30 * u, 30 * u, 'rgb(255 214 130 / .13)'); rr(-47 * u, -62 * u, 2 * u, 62 * u, u, '#241c30'); c.fillStyle = '#ffd98c'; c.beginPath(); c.moveTo(-52 * u, -76 * u); c.lineTo(-40 * u, -76 * u); c.lineTo(-35 * u, -60 * u); c.lineTo(-57 * u, -60 * u); c.fill();
+    rr(30 * u, -78 * u, 34 * u, 2 * u, 0, '#241c30'); [6, 9, 5, 8].forEach((b, i) => rr((33 + i * 6) * u, (-78 - 6 - b) * u, 4.4 * u, (6 + b) * u, u / 2, ['#c9705a', '#6d8fb3', '#d8a63a', '#7fa384'][i])); }
+  const sway = Math.sin(t * 0.9 + k) * 1.6 * u, nod = Math.sin(t * 1.7 + k) * 0.8 * u + (talking ? Math.sin(t * 6) * 0.5 * u : 0), tilt = Math.sin(t * 0.7 + k) * 0.05;
+  c.translate(sway, 0);
+  if (P.style === 'long') { c.save(); c.translate(0, -50 * u + nod); c.rotate(tilt * 0.6); blob(0, 0, 22 * u, 24 * u, P.hair); rr(-22 * u, 0, 44 * u, 30 * u, 10 * u, P.hair); c.restore(); }
+  rr(-34 * u, -20 * u, 68 * u, 60 * u, 20 * u, P.shirt);
+  rr(-7 * u, -34 * u, 14 * u, 20 * u, 6 * u, P.shade);
+  c.translate(0, -50 * u + nod); c.rotate(tilt);
+  blob(-16.5 * u, 1 * u, 3 * u, 4 * u, P.shade); blob(16.5 * u, 1 * u, 3 * u, 4 * u, P.shade);
+  blob(0, 0, 16.5 * u, 20 * u, P.skin);
+  c.save(); c.beginPath(); c.ellipse(0, 0, 17.4 * u, 20.8 * u, 0, 0, 7); c.clip();
+  if (P.style === 'short') { blob(-3 * u, -19 * u, 21 * u, 11 * u, P.hair, -0.12); }
+  if (P.style === 'long') { blob(-11 * u, -18 * u, 15 * u, 12 * u, P.hair, -0.5); blob(12 * u, -18 * u, 12 * u, 12 * u, P.hair, 0.6); }
+  c.restore();
+  const bl = (t * 0.31 + k) % 1 < 0.035 ? 0.1 : 1;
+  for (const s of [-1, 1]) { blob(s * 6.4 * u, 0, 1.7 * u, 2.2 * u * bl, '#1b1512'); c.strokeStyle = P.hair; c.lineWidth = 1.1 * u; c.lineCap = 'round'; c.beginPath(); c.moveTo((s * 6.4 - 2.6) * u, (-5 - (s < 0 ? 0 : 0.4)) * u); c.quadraticCurveTo(s * 6.4 * u, -6.6 * u, (s * 6.4 + 2.6) * u, -5 * u); c.stroke(); }
+  c.strokeStyle = P.shade; c.lineWidth = 1 * u; c.beginPath(); c.moveTo(0.4 * u, 1 * u); c.quadraticCurveTo(2 * u, 5 * u, -0.6 * u, 5.4 * u); c.stroke();
+  const open = talking ? Math.abs(Math.sin(t * 9 + k) * Math.sin(t * 5.3)) : 0;
+  if (open > 0.15) blob(0, 11 * u, 4 * u, (0.8 + 2.6 * open) * u, '#5e2620');
+  else { c.strokeStyle = '#5e2620'; c.lineWidth = 1.2 * u; c.beginPath(); c.moveTo(-4.6 * u, 10 * u); c.quadraticCurveTo(0, 14 * u, 4.6 * u, 10 * u); c.stroke(); }
+  c.restore();
+}
+function selfView(win) { const cv = win.l, st = win.d.querySelector('.stage').clientWidth, w = Math.max(96, st * 0.24); cv.style.width = w + 'px'; cv.style.height = w * 0.75 + 'px'; }
+
+// ---------- static bits built once ----------
+const CARDS = [['Flooding', 'Token buckets cut off the sender. The partner never feels it.'],
+  ['Reading too slowly', 'At most 256 KB waits for a slow client, for 10 seconds. Then it is dropped.'],
+  ['Holding connections open', 'Plain HTTP ends after 60 seconds, and every address has a cap.']];
+$('cards').innerHTML = CARDS.map(([a, b], i) => `<div class="abs card" style="left:${110 + i * 580}px;top:280px;width:540px;height:620px;border-radius:28px;background:var(--surface);overflow:hidden">
+  <canvas width="540" height="350"></canvas><div style="padding:0 36px"><p style="font-size:38px;font-weight:650;line-height:1.15;letter-spacing:-.02em">${a}</p><p class="sub" style="font-size:29px;margin-top:14px">${b}</p></div></div>`).join('');
+
+const LEVELS = [[10000, '0.2'], [50000, '0.2'], [100000, '0.3–0.4'], [200000, '0.4–1.0'], [300000, '0.6']];
+$('levels').innerHTML = `<p class="abs" style="left:110px;top:640px;font-size:34px;color:var(--muted)">Typical time to find a partner</p>` + LEVELS.map(([n, ms], i) => `<div class="abs level" style="left:${110 + i * 345}px;top:710px;width:325px;border-top:3px solid var(--line);padding-top:22px">
+  <p class="num" style="font-size:66px">${ms}<span style="font-size:34px;letter-spacing:0;color:var(--muted)"> ms</span></p><p class="sub" style="font-size:30px">${n.toLocaleString('en')} people</p></div>`).join('');
+
+const STATS = [[0.6, 1, 'ms', 'to find a partner, typically'], [0.7, 1, 'ms', 'to deliver a message, typically'], [130, 0, 'MB', 'of memory for the whole server'], [0.71, 2, 'cores', 'of the two were busy']];
+$('stats').innerHTML = STATS.map(([, , unit, label], i) => `<div class="abs stat" style="left:${110 + (i % 2) * 870}px;top:${310 + (i >> 1) * 310}px;width:830px;border-top:1.5px solid var(--line);padding-top:26px">
+  <p class="num" style="font-size:150px;line-height:1"><span></span><i style="font-style:normal;font-size:56px;letter-spacing:-.01em;color:var(--muted)"> ${unit}</i></p><p class="sub" style="font-size:36px;margin-top:10px">${label}</p></div>`).join('');
+
+const BARS = [
+  { title: 'Server memory', why: 'Event loops instead of a task per person', from: 918, to: 40, unit: 'MB', dp: 0 },
+  { title: 'CPU in use', why: 'Partners talk without the matchmaker', from: 0.53, to: 0.31, unit: 'cores', dp: 2 },
+  { title: 'Slowest 1% of messages when everyone reconnects at once', why: 'Waiting people indexed by interest', from: 4869, to: 2, unit: 'ms', dp: 0 }];
+$('bars').innerHTML = BARS.map((b, i) => `<div class="abs bar" style="left:110px;top:${270 + i * 225}px;width:1700px;height:200px">
+  <p style="font-size:38px;font-weight:650">${b.title} <span style="font-weight:400;color:var(--muted);font-size:30px;margin-left:14px">${b.why}</span></p>
+  ${['#5d6370', ACCENT].map((c, k) => `<div class="abs" style="left:0;top:${66 + k * 62}px;height:48px"><span class="abs fill" style="left:0;top:0;height:48px;border-radius:8px;background:${c}"></span><span class="abs val num" style="top:0;font-size:38px;letter-spacing:-.02em;line-height:48px;white-space:nowrap;color:${k ? TEXT : MUTED}"></span></div>`).join('')}</div>`).join('');
+
+// ---------- drawing ----------
+const bg = $('bg').getContext('2d'), net = $('net').getContext('2d'), crowd = $('crowd').getContext('2d');
+const disc = (c, x, y, r, f, a = 1) => { c.globalAlpha = a; c.fillStyle = f; c.beginPath(); c.arc(x, y, r, 0, 7); c.fill(); c.globalAlpha = 1; };
+
+function drawWalkers(t, alpha) {
+  for (let i = 0; i < 150; i++) {
+    const dir = i % 2 ? 1 : -1, speed = 70 + rnd(i) * 150, r = 6 + rnd(i + 500) * 13;
+    const span = W + 200, x = (((rnd(i + 90) * span + dir * speed * t) % span) + span) % span - 100;
+    const y = 60 + rnd(i + 200) * 960 + Math.sin(t * 3 + i) * 4, mid = Math.abs(y - 515) < 100 ? 0.12 : 1;
+    disc(bg, x, y, r, '#8d94a3', alpha * mid * (0.18 + rnd(i + 40) * 0.4));
+  }
+}
+function pair(t, meet, y, r, a) { // two people walk in, stop, and stay
+  const x = out(prog(t, meet - 1.6, meet)), gap = r * 1.35;
+  disc(bg, lerp(-60, W / 2 - gap, x), y, r, ACCENT, a); disc(bg, lerp(W + 60, W / 2 + gap, x), y, r, TEXT, a);
+}
+
+function drawCard(i, t) { // t: seconds since the card appeared
+  const c = document.querySelectorAll('.card canvas')[i].getContext('2d'); c.clearRect(0, 0, 540, 350);
+  const you = [160, 165], them = [380, 165];
+  if (i === 0) {
+    const cut = prog(t, 2.9, 3.1), wall = 300;
+    for (let k = 0; k < 34; k++) {
+      const s = 0.7 + k * 0.066, x = lerp(150, wall, clamp((t - s) / 0.35)), y = 165 + (rnd(k) - 0.5) * 80, fall = clamp((t - s - 0.35) / 0.6);
+      if (t > s && s < 2.9 && fall < 1) { c.fillStyle = BAD; c.globalAlpha = 1 - fall; c.beginPath(); c.roundRect(x - 11 - fall * 40 * rnd(k + 9), y - 7 + fall * fall * 130, 22, 14, 4); c.fill(); c.globalAlpha = 1; }
+    }
+    const hot = t > 1 && t < 3 ? 1 : 0.5; c.strokeStyle = ACCENT; c.globalAlpha = hot; c.lineWidth = 7; c.lineCap = 'round'; c.beginPath(); c.moveTo(wall + 10, 85); c.lineTo(wall + 10, 245); c.stroke(); c.globalAlpha = 1;
+    disc(c, 120, 165, 44, BAD, 1 - cut * 0.82); disc(c, 420, 165, 44, TEXT);
+    if (cut) { c.strokeStyle = BAD; c.lineWidth = 7; const s = 20 * out(cut); c.beginPath(); c.moveTo(120 - s, 165 - s); c.lineTo(120 + s, 165 + s); c.moveTo(120 + s, 165 - s); c.lineTo(120 - s, 165 + s); c.stroke(); }
+  } else if (i === 1) {
+    const fill = prog(t, 0.6, 2.4), cut = prog(t, 2.8, 3);
+    disc(c, 90, 165, 40, ACCENT); disc(c, 450, 165, 40, TEXT, 1 - cut * 0.82);
+    c.strokeStyle = fill === 1 ? BAD : '#5d6370'; c.lineWidth = 4; c.beginPath(); c.roundRect(160, 115, 210, 100, 14); c.stroke();
+    const n = Math.floor(fill * 10 + 0.001); for (let k = 0; k < n; k++) { c.fillStyle = fill === 1 ? BAD : '#8d94a3'; c.globalAlpha = 1 - cut; c.beginPath(); c.roundRect(350 - k * 19.5, 127, 13, 76, 4); c.fill(); } c.globalAlpha = 1;
+    c.fillStyle = MUTED; c.font = '500 28px system-ui'; c.textAlign = 'center'; c.fillText(`${Math.round(fill * 256)} KB`, 265, 262);
+    if (cut) { c.strokeStyle = BAD; c.lineWidth = 7; const s = 18 * out(cut); c.beginPath(); c.moveTo(450 - s, 165 - s); c.lineTo(450 + s, 165 + s); c.moveTo(450 + s, 165 - s); c.lineTo(450 - s, 165 + s); c.stroke(); }
+  } else {
+    const run = prog(t, 0.6, 2.8), done = prog(t, 2.8, 3);
+    c.lineWidth = 12; c.strokeStyle = LINE; c.beginPath(); c.arc(270, 165, 92, 0, 7); c.stroke();
+    c.strokeStyle = done ? BAD : ACCENT; c.lineCap = 'round'; c.beginPath(); c.arc(270, 165, 92, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * run); c.stroke();
+    c.fillStyle = TEXT; c.textAlign = 'center'; c.font = '700 60px system-ui'; c.fillText(done ? 'closed' : Math.round(run * 60) + ' s', 270, 186, 150);
+  }
+}
+
+function flow(c, pts, t, color, a, { dash = false, both = true, size = 7, gap = 90 } = {}) { // a line with things moving along it
+  if (a <= 0) return;
+  c.globalAlpha = a * 0.55; c.strokeStyle = color; c.lineWidth = 4; c.setLineDash(dash ? [12, 12] : []); c.beginPath(); c.moveTo(...pts[0]); pts.slice(1).forEach((p) => c.lineTo(...p)); c.stroke(); c.setLineDash([]);
+  const seg = pts.slice(1).map((p, i) => Math.hypot(p[0] - pts[i][0], p[1] - pts[i][1])), len = seg.reduce((x, y) => x + y);
+  const point = (s) => { let i = 0; while (i < seg.length - 1 && s > seg[i]) s -= seg[i++]; const k = s / seg[i]; return [lerp(pts[i][0], pts[i + 1][0], k), lerp(pts[i][1], pts[i + 1][1], k)]; };
+  for (let s = (t * 260) % gap; s < len; s += gap) { disc(c, ...point(s), size, color, a); if (both) disc(c, ...point(len - s), size, TEXT, a); }
+}
+
+// Two loops with eight people each. Pairs on the same loop, then pairs across loops.
+const LOOP = [530, 1390].map((x) => Array.from({ length: 8 }, (_, i) => [x + Math.cos(i * Math.PI / 4 - 1.2) * 165, 500 + Math.sin(i * Math.PI / 4 - 1.2) * 165])).flat();
+const PAIRS = [[0, 3], [10, 13], [2, 14], [4, 9], [1, 6], [5, 11], [8, 12], [7, 15]];
+const along = (pts, x) => { const seg = pts.slice(1).map((p, i) => Math.hypot(p[0] - pts[i][0], p[1] - pts[i][1])); let s = x * seg.reduce((a, b) => a + b), i = 0; while (i < seg.length - 1 && s > seg[i]) s -= seg[i++]; const k = clamp(s / seg[i]); return [lerp(pts[i][0], pts[i + 1][0], k), lerp(pts[i][1], pts[i + 1][1], k)]; };
+function drawLoops(s) {
+  const c = $('lcv').getContext('2d'), v2 = inOut(prog(s, 5, 5.9)), hub = [960, 830]; c.clearRect(0, 0, W, H);
+  const label = (text, x, y, a, color = MUTED, font = '500 28px system-ui') => { c.globalAlpha = a; c.fillStyle = color; c.font = font; c.textAlign = 'center'; c.fillText(text, x, y); c.globalAlpha = 1; };
+  const come = prog(s, 0.3, 0.9);
+  c.globalAlpha = v2; c.strokeStyle = LINE; c.lineWidth = 3;
+  for (const x of [180, 1040]) { c.fillStyle = '#13151a'; c.beginPath(); c.roundRect(x, 255, 700, 480, 28); c.fill(); c.stroke(); }
+  c.globalAlpha = 1;
+  [530, 1390].forEach((x, i) => { c.globalAlpha = v2; c.strokeStyle = '#5d6370'; c.lineWidth = 5; c.beginPath(); c.arc(x, 500, 78, s * 2.4 + i, s * 2.4 + i + 5); c.stroke(); c.globalAlpha = 1; label(`loop ${i + 1}`, x, 510, v2, TEXT, '600 30px system-ui'); });
+  // the inbox between the loops
+  c.globalAlpha = v2; c.strokeStyle = '#8d94a3'; c.lineWidth = 3; c.fillStyle = '#181a20'; c.beginPath(); c.roundRect(915, 455, 90, 90, 14); c.fill(); c.stroke(); c.globalAlpha = 1; label('inbox', 960, 509, v2, TEXT, '600 26px system-ui');
+  LOOP.forEach(([x, y], i) => { // buffers per connection, which go away
+    const b = 1 - v2; if (b > 0) { c.globalAlpha = come * b * 0.9; c.fillStyle = '#3a3f4b'; c.beginPath(); c.roundRect(x - 44, y - 44, 88, 88, 12); c.fill(); c.globalAlpha = 1; }
+    disc(c, x, y, 24, PAIRS.some((p) => p[0] === i) ? ACCENT : TEXT, come);
+  });
+  PAIRS.forEach(([a, b], i) => {
+    const A = LOOP[a], B = LOOP[b], cross = (a < 8) !== (b < 8);
+    const path = v2 < 0.5 ? [A, hub, B] : cross ? [A, [960, 500], B] : [A, B];
+    const dur = v2 < 0.5 ? 1.5 : cross ? 0.8 : 0.45, x = ((s + i * 0.23) % 1.6) / dur, back = Math.floor((s + i * 0.23) / 1.6) % 2;
+    c.globalAlpha = come * Math.abs(v2 - 0.5) * 0.5; c.strokeStyle = '#8d94a3'; c.lineWidth = 2; c.beginPath(); path.forEach((p, k) => k ? c.lineTo(...p) : c.moveTo(...p)); c.stroke(); c.globalAlpha = 1;
+    if (x < 1) disc(c, ...along(back ? [...path].reverse() : path, x), 10, v2 < 0.5 ? BAD : ACCENT, come * Math.abs(v2 - 0.5) * 2);
+  });
+  // matchmaker, and how busy it is
+  const every = v2 < 0.5 ? 1 : (s % 1.5 < 0.25 ? 1 : 0.15);
+  c.globalAlpha = come; c.fillStyle = '#181a20'; c.strokeStyle = v2 < 0.5 ? BAD : ACCENT; c.lineWidth = 2 + 3 * every; c.beginPath(); c.roundRect(hub[0] - 170, hub[1] - 42, 340, 84, 18); c.fill(); c.stroke(); c.globalAlpha = 1;
+  label('Matchmaker', hub[0], hub[1] + 11, come, TEXT, '650 32px system-ui');
+  label('every message waits for its lock', hub[0] + 420, hub[1] + 10, come * (1 - v2)); label('only to find or leave a partner', hub[0] + 410, hub[1] + 10, v2);
+  label('same loop: straight to the partner', 530, 712, v2 * prog(s, 6.4, 6.9)); label('other loop: through its inbox', 1390, 712, v2 * prog(s, 7.4, 7.9));
+}
+
+const TAGS = [['chess', 3], ['films', 5], ['football', 4], ['guitar', 2], ['music', 6], ['rust', 3], ['travel', 5]];
+function drawIndex(s) {
+  const c = $('icv').getContext('2d'); c.clearRect(0, 0, W, H);
+  const N = 44, g = 11.2, x0 = 110, y0 = 335, done = Math.floor(N * N * prog(s, 1, 5));
+  for (let i = 0; i < N * N; i++) { const row = Math.floor(i / N), col = i % N, hot = i <= done && i > done - 50 && s > 1 && s < 5; c.globalAlpha = prog(s, 0.6, 1.1); c.fillStyle = hot ? '#fff' : i < done ? BAD : '#22252d'; c.fillRect(x0 + col * g * 1.55, y0 + row * g, g * 1.55 - 2, g - 2); }
+  c.globalAlpha = 1;
+  const a = prog(s, 5.4, 6);
+  TAGS.forEach(([tag, n], i) => {
+    const y = 350 + i * 68, want = ['guitar', 'music'].indexOf(tag), hit = want >= 0 && s > 6.8 + want * 0.35;
+    c.globalAlpha = a; c.fillStyle = hit ? ACCENT : '#22252d'; c.beginPath(); c.roundRect(1010, y, 190, 52, 12); c.fill(); c.fillStyle = hit ? '#1a1500' : TEXT; c.font = '600 28px system-ui'; c.textAlign = 'left'; c.fillText(tag, 1030, y + 36);
+    for (let k = 0; k < n; k++) { const chosen = tag === 'music' && k === 0 && s > 7.9; disc(c, 1250 + k * 52, y + 26, chosen ? 22 + 5 * Math.sin(clamp((s - 7.9) / 0.4) * Math.PI) : 17, chosen ? ACCENT : hit ? TEXT : '#5d6370', a); }
+  });
+  c.globalAlpha = prog(s, 6.2, 6.7); c.textAlign = 'left'; c.fillStyle = TEXT; c.font = '500 28px system-ui'; c.fillText('new: guitar, music', 1590, 624); disc(c, 1562, 614, 14, TEXT, c.globalAlpha); c.globalAlpha = 1;
+}
+
+function drawFuzz(s) {
+  const c = $('fcv').getContext('2d'); c.clearRect(0, 0, W, H); const a = prog(s, 0.4, 0.9), cycle = 1.05, y = 480;
+  c.textAlign = 'center';
+  for (let i = 0; i < 17; i++) { // bytes streaming in
+    const x = 110 + ((i * 62 + s * 420) % 1054), id = Math.floor((i * 62 + s * 420) / 1054) * 26 + i, bad = rnd(id) < 0.22;
+    c.globalAlpha = a * clamp((x - 110) / 80) * clamp((1110 - x) / 80); c.fillStyle = bad ? BAD : '#22252d'; c.beginPath(); c.roundRect(x, y - 32, 54, 64, 10); c.fill();
+    c.fillStyle = bad ? '#2a0d09' : TEXT; c.font = '600 26px ui-monospace,Menlo,monospace'; c.fillText(Math.floor(rnd(id + 5) * 256).toString(16).padStart(2, '0'), x + 27, y + 9);
+  }
+  [['Mine', 380], ['tungstenite', 580]].forEach(([name, cy], k) => {
+    c.globalAlpha = a; c.strokeStyle = '#5d6370'; c.lineWidth = 3; c.beginPath(); c.moveTo(1120, y); c.lineTo(1200, cy); c.stroke();
+    c.fillStyle = '#181a20'; c.strokeStyle = k ? LINE : ACCENT; c.beginPath(); c.roundRect(1200, cy - 60, 330, 120, 20); c.fill(); c.stroke();
+    c.fillStyle = TEXT; c.font = '650 36px system-ui'; c.fillText(name, 1365, cy + 12);
+    const round = Math.floor((s - 0.8) / cycle), ok = [1, 0, 0, 1, 0, 1, 0][round % 7], pop = s > 0.8 ? out(clamp(((s - 0.8) % cycle) / 0.2)) : 0;
+    c.globalAlpha = a * pop; c.strokeStyle = c.fillStyle = ok ? '#5fd38a' : BAD; c.lineWidth = 8; c.lineCap = 'round'; c.beginPath();
+    if (ok) { c.moveTo(1575, cy); c.lineTo(1590, cy + 16); c.lineTo(1618, cy - 16); } else { c.moveTo(1578, cy - 16); c.lineTo(1610, cy + 16); c.moveTo(1610, cy - 16); c.lineTo(1578, cy + 16); } c.stroke();
+    c.textAlign = 'left'; c.font = '600 32px system-ui'; c.fillText(ok ? 'accept' : 'refuse', 1640, cy + 11); c.textAlign = 'center';
+  });
+  c.globalAlpha = 1;
+}
+
+// ---------- the timeline ----------
+function seek(t) {
+  bg.clearRect(0, 0, W, H);
+  for (const [id, a, b] of SCENES) {
+    const el = $(id), on = t >= a && t < b;
+    el.style.display = on ? '' : 'none';
+    if (on) el.style.opacity = Math.min(a ? prog(t, a, a + 0.35) : 1, b < DURATION ? 1 - prog(t, b - 0.3, b) : 1);
+  }
+  const S = (id) => t - SCENES.find((x) => x[0] === id)[1], now = SCENES.find((x) => t < x[2])[0];
+  if (now === 's4') { // the app, briefly
+    const s = S('s4'), w = WIN['w-chat'];
+    const k = out(prog(s, 0, 0.9)); w.box.style.transform = `translateY(${(1 - k) * 80}px)`;
+    rise($('s4a'), s, 0.2);
+    const second = false, base = { mode: 'video', online: '1,284 online', pulse: pulse(t) };
+    let st, face;
+    if (s < 1.3 || (second && s < 11.2)) st = { state: 'searching', status: 'Looking for someone…' };
+    else {
+      const m0 = second ? 11.2 : 1.3, live = s > m0 + 0.6;
+      st = { state: 'chatting', status: `You're talking to a stranger. You both like ${second ? 'rust' : 'music, guitar'}.`, stage: 'Connecting video…', live,
+        msgs: msgs(second ? [[12.3, 'them', 'hi from Lisbon!']] : [[3, 'them', 'is that a guitar behind you?'], [5.9, 'me', 'it is! badly played, though'], [7.7, 'them', 'play something then']], s),
+        draft: second ? '' : s < 5.9 ? typed('it is! badly played, though', s, 4.4, 0.05) : '', theyType: !second && s > 6.6 && s < 7.7, next: !second && s > 9.5 ? 'Sure?' : '' };
+      face = live && [second ? 'leo' : 'mia', t, second ? s > 12.4 : s > 2.4 && s < 4.6 || s > 7.6];
+    }
+    w.w.__set({ ...base, ...st }); if (face) person(w.r, face[0], t, face[1]); selfView(w); person(w.l, 'you', t, s > 4.8 && s < 7);
+  } else if (now === 's6') { // 6 abuse
+    const s = S('s6'); rise($('s6').firstElementChild, s, 0.1);
+    document.querySelectorAll('.card').forEach((el, i) => { rise(el, s, 0.3 + i * 1.7); drawCard(i, s - 0.3 - i * 1.7); });
+  } else if (now === 's7') { // 7 how it works
+    const s = S('s7'), blocked = inOut(prog(s, 4.7, 5.2));
+    show($('s7a'), out(prog(s, 0.1, 0.8)) * (1 - prog(s, 4.4, 4.7)), 0); show($('s7b'), out(prog(s, 4.7, 5.3)), (1 - out(prog(s, 4.7, 5.3))) * 24);
+    document.querySelectorAll('#s7 > .node').forEach((n, i) => rise(n, s, [0.3, 0.4, 3.9][i])); rise($('n-app'), s, 1.9);
+    net.clearRect(0, 0, W, H);
+    const d = prog(s, 0.9, 1.4) * (1 - blocked);
+    flow(net, [[450, 330], [1470, 330]], t, ACCENT, d, { size: 11, gap: 70 });
+    net.font = '500 32px system-ui'; net.textAlign = 'center'; net.fillStyle = TEXT; net.globalAlpha = d; net.fillText('video and audio, straight between browsers', 960, 300); net.globalAlpha = 1;
+    if (blocked) { net.strokeStyle = BAD; net.lineWidth = 9; net.lineCap = 'round'; const z = 24 * out(blocked); net.beginPath(); net.moveTo(960 - z, 330 - z); net.lineTo(960 + z, 330 + z); net.moveTo(960 + z, 330 - z); net.lineTo(960 - z, 330 + z); net.stroke();
+      net.globalAlpha = blocked * 0.35; net.strokeStyle = '#8d94a3'; net.lineWidth = 4; net.setLineDash([10, 14]); net.beginPath(); net.moveTo(450, 330); net.lineTo(910, 330); net.moveTo(1010, 330); net.lineTo(1470, 330); net.stroke(); net.setLineDash([]); net.globalAlpha = 1; }
+    flow(net, [[340, 382], [340, 555], [800, 555]], t, ACCENT, blocked, { size: 11, gap: 70 }); flow(net, [[1120, 555], [1580, 555], [1580, 382]], t, ACCENT, blocked, { size: 11, gap: 70 });
+    const c = prog(s, 2.4, 2.9);
+    flow(net, [[250, 382], [250, 855], [330, 855]], t, '#8d94a3', c, { size: 5, gap: 120 });
+    flow(net, [[702, 855], [790, 855]], t, '#8d94a3', c, { size: 5, gap: 60, both: false }); flow(net, [[1130, 855], [1218, 855]], t, '#8d94a3', c, { size: 5, gap: 60 });
+    flow(net, [[1670, 382], [1670, 855], [1590, 855]], t, '#8d94a3', c, { size: 5, gap: 120 });
+    net.font = '500 30px system-ui'; net.fillStyle = TEXT; net.globalAlpha = c; net.textAlign = 'right'; net.fillText('text chat', 228, 630); net.textAlign = 'left'; net.fillText('text chat', 1692, 630); net.globalAlpha = 1;
+  } else if (now === 's8') { // 8 the crowd
+    const s = S('s8'), x = prog(s, 0.3, 4.4), n = 300000 * (x < 1 ? inOut(x) : 1);
+    $('count').textContent = (Math.round(n / 100) * 100).toLocaleString('en');
+    crowd.clearRect(0, 0, W, H);
+    for (let i = 0; i < 3000; i++) { // one dot per 100 people
+      const at = rnd(i + 7) * 300000; if (at > n) continue;
+      const px = 12 + (i % 75) * 25.6, py = 14 + Math.floor(i / 75) * 27, inText = px < 1640 && py > 60 && py < 460 || py > 620;
+      disc(crowd, px, py, 5, i % 7 ? '#8d94a3' : ACCENT, (inText ? 0.07 : 0.55) * (0.7 + 0.3 * Math.sin(t * 2 + i)));
+    }
+    document.querySelectorAll('.level').forEach((el, i) => { const hit = n >= LEVELS[i][0]; const a = hit ? 1 : 0.22; show(el, a); el.style.borderColor = hit ? ACCENT : LINE; });
+  } else if (now === 's8b') { // 8b the numbers
+    const s = S('s8b'); rise($('s8b').firstElementChild, s, 0.05);
+    document.querySelectorAll('.stat').forEach((el, i) => { rise(el, s, 0.25 + i * 0.22); el.querySelector('span').textContent = (STATS[i][0] * out(prog(s, 0.25 + i * 0.22, 1.5 + i * 0.22))).toFixed(STATS[i][1]); });
+  } else if (now === 's9') { // 9 before and after
+    const s = S('s9'); rise($('s9').firstElementChild, s, 0.1);
+    document.querySelectorAll('.bar').forEach((el, i) => {
+      const b = BARS[i], a = 0.4 + i * 1.5; rise(el, s, a);
+      [...el.querySelectorAll('.fill')].forEach((f, k) => {
+        const v = k ? b.to : b.from, x = out(prog(s, a + 0.2 + k * 0.6, a + 1.1 + k * 0.6)), w = Math.max(6, 1380 * v / b.from) * x; f.style.width = w + 'px';
+        const val = f.nextElementSibling; val.style.left = w + 20 + 'px'; val.style.opacity = x; val.textContent = `${(v * x).toLocaleString('en', { minimumFractionDigits: b.dp, maximumFractionDigits: b.dp })} ${b.unit}`;
+      });
+    });
+  } else if (now === 'loops') {
+    const s = S('loops'), x = 1 - prog(s, 4.7, 5), y = out(prog(s, 5.1, 5.7));
+    show($('la'), out(prog(s, 0.1, 0.7)) * x); show($('lc'), out(prog(s, 0.3, 0.9)) * x); show($('lb'), y, (1 - y) * 24); show($('ld'), y, (1 - y) * 24);
+    const m = inOut(prog(s, 5.6, 7.4)); $('lnum').style.opacity = prog(s, 1.2, 1.8);
+    $('lnum').innerHTML = `<span style="color:var(--muted);font-weight:500;font-size:36px;letter-spacing:0">100,000 people &nbsp; </span><span style="color:${m > 0.5 ? ACCENT : TEXT}">${Math.round(lerp(918, 40, m))} MB &nbsp; ${lerp(0.53, 0.31, m).toFixed(2)} cores</span>`;
+    drawLoops(s);
+  } else if (now === 'index') {
+    const s = S('index'); rise($('index').firstElementChild, s, 0.1); rise($('ia'), s, 0.4); rise($('ib'), s, 5.2); drawIndex(s);
+    $('ina').style.opacity = prog(s, 1, 1.4); $('ina').textContent = (7.4 * prog(s, 1, 5)).toFixed(1) + ' seconds'; rise($('inb'), s, 8.1);
+  } else if (now === 'fuzz') {
+    const s = S('fuzz'); rise($('fuzz').firstElementChild, s, 0.1); rise($('fs'), s, 0.25); rise($('fn'), s, 0.7); rise($('fm'), s, 4.2); drawFuzz(s);
+    $('fnum').textContent = (Math.round(3e6 * inOut(prog(s, 0.8, 5.2)) / 1000) * 1000).toLocaleString('en');
+  } else { // 10 end
+    const s = S('s10'); drawWalkers(t, 0.35 * prog(s, 0, 1) * (1 - prog(s, 5.4, 6))); bg.fillStyle = '#0f1014'; bg.globalAlpha = 0.55; bg.fillRect(420, 300, 1080, 640); bg.globalAlpha = 1;
+    pair(s, 1.2, 430, 62, 1 - prog(s, 5.5, 6)); rise($('s10').firstElementChild, s, 0.7); $('cmd').textContent = '$ ' + typed('cargo run', s, 1.9, 0.09);
+    $('s10').style.opacity = 1 - prog(s, 5.5, 6);
+  }
+}
+
+addEventListener('load', async () => {
+  await document.fonts.ready;
+  setup('w-chat');
+  document.querySelectorAll('.scene').forEach((e) => { e.style.display = 'none'; });
+  seek(0); window.ready = true;
+  if (location.search.includes('play')) { const t0 = performance.now(); const f = (n) => { seek(((n - t0) / 1000) % DURATION); requestAnimationFrame(f); }; requestAnimationFrame(f); }
+});
+</script>
+</body>
+</html>
