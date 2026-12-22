@@ -47,8 +47,8 @@ web/
   index.html  style.css  app.js
 ```
 
-Dependencies: `axum` (feature `ws`), `tokio`, `tower-http` (feature `fs`), `serde`, `serde_json`, `futures-util`.
-Load test only: `tokio-tungstenite`. Nothing else until a milestone needs it.
+Dependencies: `axum` (feature `ws`), `tokio`, `tower-http` (feature `fs`), `serde`, `serde_json`; `hyper`, `hyper-util`, `mio` and `slab` for handing sockets to the event loops; `hmac`, `sha1` and `base64` for TURN logins and the handshake.
+Tests and load test only: `tokio-tungstenite`, `futures-util`. Nothing else until a milestone needs it.
 
 ## Wire protocol
 
@@ -60,11 +60,11 @@ Client to server:
 | `t` | Fields | Meaning |
 |---|---|---|
 | `find` | `mode`: `"video"` or `"text"`; `interests`: string[]; `lang`: 2-letter code or `""`; `region`: IANA timezone or `""` | Enter the queue. If currently paired, the server treats it as `leave` first |
-| `leave` | none | End the current chat |
+| `leave` | none | End the current chat. Not while waiting for a match: `matched` may already be on its way, and would be about a chat that is over. To stop searching, close the socket |
 | `report` | none | End the current chat and count a report |
 | `msg` | `text` | Chat message to the partner |
 | `typing` | none | Typing hint to the partner |
-| `signal` | `data`: `{sdp}` or `{ice}` | Opaque WebRTC handshake payload, relayed untouched |
+| `signal` | `data`: `{sdp}` or `{ice}` | Opaque WebRTC handshake payload, relayed as is |
 
 Server to client:
 
@@ -84,7 +84,8 @@ Frames that are invalid, oversized, or sent in the wrong state are dropped silen
 **Matchmaker.** A plain struct behind a mutex, locked only for connect, find, leave, report and disconnect. It returns notes (`online`, `matched`, `left`) that are put in the loops' inboxes while the lock is held, so every client sees them in the order they were decided. State:
 
 - `partner: HashMap<Id, Id>`
-- `waiting: [VecDeque<Waiter>; 2]`, one queue per mode, oldest first. `Waiter` holds id, interests, lang, region, and the time it joined.
+- `waiting: [Queue; 2]`, one per mode: a `BTreeMap` of waiters by arrival number, and an index from interest to arrival numbers. `Waiter` holds id, interests, lang, region, and the time it joined.
+- `place: HashMap<Id, (Mode, arrival number)>`, to find someone who leaves
 
 **Matching rule.** When a user calls `find`, scan that mode's queue from the oldest and take the first acceptable waiter. "Acceptable" loosens with how long the *waiter* has been queued:
 
@@ -94,9 +95,9 @@ Frames that are invalid, oversized, or sent in the wrong state are dropped silen
 | 3–6 s | shares the language |
 | over 6 s | is anyone |
 
-A language of `""` matches every language. Among acceptable waiters, prefer one in the same region (the part of the timezone before `/`, e.g. `Asia`). If nobody is acceptable, the user is appended to the queue. A 1-second tick re-checks the head of each queue so two waiting users pair up once their constraints loosen.
+A language of `""` matches every language. Among acceptable waiters, prefer one in the same region (the part of the timezone before `/`, e.g. `Asia`). If nobody is acceptable, the user is appended to the queue. A 1-second tick compares everyone with those who have waited over 3 s, so two waiting users pair up once their constraints loosen. Younger pairs were already compared under the same rule.
 
-Known ceiling: the scan is O(queue length). That is fine while queues are short, which they are whenever matching works. If the load test shows it matters, index waiters by interest.
+The index only makes this faster; a test checks that it pairs the same people as a plain scan. Known ceiling: `find` without any interests still scans the queue.
 
 **Leaving.** `leave` and disconnect remove the pair and send `left` to the other side.
 
@@ -142,8 +143,10 @@ The server faces the open internet, so every limit here is enforced server-side.
 
 - [x] Frame size cap: 64 KB for `signal`, 8 KB for everything else
 - [x] Field limits: `text` at most 2000 chars; at most 8 interests of 24 chars, lowercased and trimmed; `lang` exactly 2 ASCII letters or empty
-- [x] Per-connection rate limits, as token buckets: messages 20 at once then 4/s; `find` 15 at once then 30/min (10/min would have cut off someone skipping quickly); `signal` 100 at once then 20/s. Exceeding one closes the socket
-- [x] Per-IP connection cap (start at 10)
+- [x] Per-connection rate limits, as token buckets: messages 20 at once then 4/s; `find` 15 at once then 30/min (10/min would have cut off someone skipping quickly); `signal` 300 at once then 60/s. Exceeding one closes the socket with code 4008
+- [x] What one client may push to its partner: 192 KB at once, then 32 KB/s. Less than the partner's outbox holds, so nobody can get someone else cut off as "too slow"
+- [x] Plain HTTP: 60 s per connection, and ten times the per-IP cap when no proxy is in front
+- [x] Per-IP connection cap (start at 10). Over it, the socket is closed with code 4029
 - [x] Ping every 30 s; drop connections that miss two pongs
 - [x] Bounded outbound channels; a client that cannot keep up is disconnected, never buffered without limit
 - [x] Graceful shutdown on SIGTERM
@@ -197,8 +200,9 @@ Already built in `web/`.
 Behaviour worth knowing when building the server:
 
 - The client sends `find` as soon as the socket opens, and again for every "Next"
-- It sends `leave` before `find` only when a chat is live
-- "Next" during a live chat needs two presses (or Esc twice) within 2.5 s
+- `find` during a live chat also ends it, so skipping is one frame. `leave` is only sent by "Stop"
+- After a chat has ended, a lost connection stays lost until the user asks for a new chat. Nobody is put on camera again without asking
+- "Next" during a live chat needs two presses (or Esc twice) within 8 s
 - The camera stream is kept across matches and released on "Stop"
 - Stranger text is always rendered with `textContent`, never as HTML
 
