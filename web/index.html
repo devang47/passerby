@@ -11,7 +11,10 @@
 <body>
 
 <main id="home">
-  <p class="brand"><span class="dot"></span>Passerby</p>
+  <header class="top">
+    <p class="brand"><span class="dot"></span>Passerby</p>
+    <p class="online"></p>
+  </header>
 
   <div class="hero">
     <h1>Talk to someone new.</h1>
@@ -20,10 +23,10 @@
     <form id="setup">
       <label for="tag-input">Interests <span class="hint">optional, up to 8</span></label>
       <div class="tags" id="tags">
-        <input id="tag-input" type="text" maxlength="24" autocomplete="off" autocapitalize="none"
+        <input id="tag-input" type="text" autocomplete="off" autocapitalize="none"
                placeholder="music, rust, football…" aria-describedby="tag-help">
       </div>
-      <p class="help" id="tag-help">Press Enter after each one. We look for someone who shares one first.</p>
+      <p class="help" id="tag-help">Put a comma between them, or press Enter. We look for someone who shares one first.</p>
 
       <label for="lang">Language</label>
       <select id="lang">
@@ -60,7 +63,7 @@
 <main id="chat" data-mode="video" data-state="searching" hidden>
   <header class="bar">
     <p class="brand"><span class="dot"></span>Passerby</p>
-    <p class="online" id="online"></p>
+    <p class="online"></p>
     <p class="demo" id="demo" hidden>Demo: no server, the stranger is a bot</p>
     <button type="button" class="btn small" id="report">Report</button>
     <button type="button" class="btn small" id="stop">Stop</button>

@@ -21,7 +21,8 @@ let rtcConfig = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] }, rtcC
 
 // ---------- interests ----------
 
-const cleanTag = (s) => String(s).trim().toLowerCase().replace(/\s+/g, ' ').slice(0, MAX_TAG_LEN);
+// Cuts between whole characters: half an emoji is invalid text, and the server ignores a `find` with that.
+const cleanTag = (s) => [...String(s).trim().toLowerCase().replace(/\s+/g, ' ')].slice(0, MAX_TAG_LEN).join('').trim();
 
 function renderTags() {
   const box = $('tags');
@@ -47,18 +48,23 @@ function addTag(raw) {
   if (tag && !tags.includes(tag) && tags.length < MAX_TAGS) { tags.push(tag); saveTags(); }
 }
 
-function commitTagInput() {
-  const input = $('tag-input');
-  input.value.split(',').forEach(addTag);
-  input.value = '';
+function commitTagInput(typing = false) {
+  const input = $('tag-input'), words = input.value.split(/[,，、]/);
+  const rest = typing ? words.pop().trimStart() : ''; // a word that isn't finished yet
+  words.forEach(addTag);
+  input.value = rest;
 }
 
+// Looks at the text, not at keys: phone keyboards don't say which key it was, and pasting has none.
+for (const type of ['input', 'compositionend']) {
+  $('tag-input').addEventListener(type, (e) => {
+    if (!e.isComposing && /[,，、]/.test(e.target.value)) commitTagInput(true);
+  });
+}
 $('tag-input').addEventListener('keydown', (e) => {
-  if (e.isComposing || e.keyCode === 229) return; // Enter is picking a word in a Japanese or Chinese keyboard
-  if (e.key === 'Enter' || e.key === ',') { e.preventDefault(); commitTagInput(); }
-  else if (e.key === 'Backspace' && !e.target.value && tags.length) { tags.pop(); saveTags(); }
+  if (e.key === 'Backspace' && !e.isComposing && !e.target.value && tags.length) { tags.pop(); saveTags(); }
 });
-$('tag-input').addEventListener('blur', commitTagInput);
+$('tag-input').addEventListener('blur', () => commitTagInput());
 // Keeps the focus where it is. Adding the last tag on blur can push the button away from under the click.
 document.querySelector('.actions').onmousedown = (e) => e.preventDefault();
 
@@ -81,6 +87,22 @@ function setState(next, status) {
   $('report').disabled = !chatting;
   $('next').disabled = next === 'searching';
   disarm();
+}
+
+// ---------- online count ----------
+
+function showOnline(n) {
+  document.querySelectorAll('.online').forEach((el) => { el.textContent = `${Number(n).toLocaleString()} online`; });
+}
+
+// The socket says it too, but only on connecting and with each match, and the home page has no socket.
+async function pollOnline() {
+  if (DEMO) return showOnline(1284);
+  if (document.hidden) return;
+  try {
+    const res = await fetch('/online', { signal: AbortSignal.timeout(3000) });
+    if (res.ok) showOnline((await res.json()).n);
+  } catch { /* keeps the last count */ }
 }
 
 // ---------- socket ----------
@@ -170,12 +192,14 @@ function handle(m) {
       break;
     case 'online':
       retries = 0;
-      $('online').textContent = `${Number(m.n).toLocaleString()} online`;
+      showOnline(m.n);
       break;
   }
 }
 
 // ---------- WebRTC ----------
+
+const LOST = 'The video connection was lost.';
 
 // Relay (TURN) logins expire after 6 h, so refetch hourly. On failure keep what we have: STUN still works.
 async function loadIce() {
@@ -186,12 +210,12 @@ async function loadIce() {
   } catch (e) { console.warn(e); }
 }
 
-function noVideo() {
+function noVideo(why = "Video couldn't connect on this network.") {
   clearTimeout(videoTimer);
   delete $('chat').dataset.live;
   if ($('stage-status').textContent === 'No video') return; // said so already
   $('stage-status').textContent = 'No video';
-  addLine('sys', "Video couldn't connect on this network. You can still chat by text.");
+  addLine('sys', `${why} You can still chat by text.`);
 }
 
 function startPeer(initiator) {
@@ -199,18 +223,30 @@ function startPeer(initiator) {
   localStream.getTracks().forEach((track) => peer.addTrack(track, localStream));
   peer.ontrack = (e) => { $('remote').srcObject = e.streams[0]; };
   peer.onicecandidate = (e) => { if (e.candidate && pc === peer) send({ t: 'signal', data: { ice: e.candidate } }); };
+  let up = false, dropped = false;
   peer.onconnectionstatechange = () => {
-    if (pc === peer && peer.connectionState === 'connected') clearTimeout(videoTimer);
-    if (pc === peer && peer.connectionState === 'failed') noVideo();
+    if (pc !== peer) return;
+    if (peer.connectionState === 'connected') {
+      clearTimeout(videoTimer);
+      if (dropped) $('chat').dataset.live = ''; // the first time, wait for a picture
+      up = true;
+    } else if (peer.connectionState === 'failed') {
+      if (!up) return noVideo(dropped ? LOST : undefined);
+      // It worked before, so look for a new path, once. The initiator's offer restarts both sides.
+      up = false;
+      dropped = true;
+      delete $('chat').dataset.live;
+      $('stage-status').textContent = 'Reconnecting video…';
+      videoTimer = setTimeout(noVideo, 20000, LOST);
+      if (initiator) peer.restartIce();
+    }
   };
   // Without any usable network path the browser may never report a failure.
   videoTimer = setTimeout(noVideo, 20000);
-  if (initiator) {
-    peer.createOffer()
-      .then((offer) => peer.setLocalDescription(offer))
-      .then(() => { if (pc === peer) send({ t: 'signal', data: { sdp: peer.localDescription } }); })
-      .catch(console.warn);
-  }
+  // Fires for the tracks added above, and again after `restartIce`.
+  if (initiator) peer.onnegotiationneeded = () => peer.setLocalDescription()
+    .then(() => { if (pc === peer) send({ t: 'signal', data: { sdp: peer.localDescription } }); })
+    .catch(console.warn);
 }
 
 // `peer` is the call the signal arrived for. Skipping mid-handshake replaces `pc`, so check it still is.
@@ -325,7 +361,7 @@ $('start-text').onclick = () => start('text');
 $('next').onclick = next;
 $('stop').onclick = stop;
 $('report').onclick = report;
-$('setup').onsubmit = (e) => e.preventDefault();
+$('setup').onsubmit = (e) => { e.preventDefault(); commitTagInput(); }; // Enter
 $('remote').onplaying = () => { if (pc || DEMO) $('chat').dataset.live = ''; };
 $('mic').onclick = () => toggleTrack('audio', $('mic'), 'Mute', 'Unmute');
 $('cam').onclick = () => toggleTrack('video', $('cam'), 'Camera off', 'Camera on');
@@ -356,7 +392,7 @@ document.addEventListener('keydown', (e) => {
 class FakeSocket {
   constructor() {
     this.readyState = 1;
-    setTimeout(() => { this.onopen(); this.emit({ t: 'online', n: 1284 }); }, 300);
+    setTimeout(() => this.onopen(), 300);
   }
   emit(msg) { if (this.readyState === 1) this.onmessage({ data: JSON.stringify(msg) }); }
   send(raw) {
@@ -380,6 +416,8 @@ try {
   tags = (Array.isArray(saved) ? saved : []).map(cleanTag).filter(Boolean).slice(0, MAX_TAGS);
 } catch { tags = []; }
 renderTags();
+pollOnline();
+setInterval(pollOnline, 30000);
 
 const browserLang = (navigator.language || '').slice(0, 2).toLowerCase();
 if ([...$('lang').options].some((o) => o.value === browserLang)) $('lang').value = browserLang;

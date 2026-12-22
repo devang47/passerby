@@ -14,7 +14,7 @@ const MAX_TAG_LEN: usize = 24;
 const MAX_REGION: usize = 64;
 
 /// Token bucket: `burst` at once, refilled at `per_sec`.
-struct Bucket {
+pub struct Bucket {
     tokens: f64,
     burst: f64,
     per_sec: f64,
@@ -22,7 +22,7 @@ struct Bucket {
 }
 
 impl Bucket {
-    fn new(burst: f64, per_sec: f64, now: Instant) -> Self {
+    pub fn new(burst: f64, per_sec: f64, now: Instant) -> Self {
         Bucket {
             tokens: burst,
             burst,
@@ -31,9 +31,18 @@ impl Bucket {
         }
     }
 
-    fn take(&mut self, n: f64, now: Instant) -> bool {
+    fn level(&self, now: Instant) -> f64 {
         let refill = now.saturating_duration_since(self.last).as_secs_f64() * self.per_sec;
-        self.tokens = (self.tokens + refill).min(self.burst);
+        (self.tokens + refill).min(self.burst)
+    }
+
+    /// As good as a new one, so nothing is lost by forgetting it.
+    pub fn is_full(&self, now: Instant) -> bool {
+        self.level(now) >= self.burst
+    }
+
+    pub fn take(&mut self, n: f64, now: Instant) -> bool {
+        self.tokens = self.level(now);
         self.last = now;
         let ok = self.tokens >= n;
         if ok {

@@ -69,6 +69,11 @@ async function open({ width = 1280, height = 800 } = {}) {
     },
     click: (id) => page.eval(`document.getElementById('${id}').click()`),
     state: (s) => page.until(`document.getElementById('chat').dataset.state === '${s}'`, `state ${s}`),
+    // Like a phone keyboard or a paste: the text changes, but no key event says how.
+    insert: (text) => cmd('Input.insertText', { text }),
+    async enter() {
+      for (const type of ['keyDown', 'keyUp']) await cmd('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+    },
     say: (text) => page.eval(`document.getElementById('text').value = ${JSON.stringify(text)}; document.getElementById('send').click()`),
     sees: (text) => page.until(`document.getElementById('log').textContent.includes(${JSON.stringify(text)})`, `log shows "${text}"`),
     async shot(name) {
@@ -94,25 +99,64 @@ try {
   const a = await open(), b = await open({ width: 390, height: 844 });
   await a.shot('home-desktop'); await b.shot('home-mobile');
 
+  await step('interests from a phone keyboard, a paste and Enter', async () => {
+    await b.eval(`document.getElementById('tag-input').focus()`);
+    for (const c of 'music, rust,') await b.insert(c);
+    assert.deepEqual(await b.eval('tags'), ['music', 'rust']);
+    await b.insert('football, 映画、a very long interest indeed 🙂, coo');
+    assert.deepEqual(await b.eval('tags'), ['music', 'rust', 'football', '映画', 'a very long interest ind']);
+    assert.equal(await b.eval(`document.getElementById('tag-input').value`), 'coo');
+    await b.insert('king'); await b.enter();
+    assert.equal(await b.eval('tags.at(-1)'), 'cooking');
+    assert.equal(await b.eval(`cleanTag('x'.repeat(23) + '🙂🙂')`), 'x'.repeat(23) + '🙂'); // not cut in half
+    await b.eval('tags = []; saveTags()');
+  });
+  await step('home page shows how many people are online', async () => {
+    await a.until(`/^\\d+ online$/.test(document.querySelector('#home .online').textContent)`);
+  });
   await step('video connects both ways', async () => {
     await a.click('start-video'); await b.click('start-video');
     await a.state('chatting'); await b.state('chatting');
     await a.playing(); await b.playing();
+    await a.eval('pollOnline()'); // also keeps the count in the chat's header fresh
+    assert.match(await a.eval(`document.querySelector('#chat .online').textContent`), /^[2-9]\d* online$/);
   });
   await step('text alongside video, stranger HTML stays text', async () => {
     await a.say('<img src=x onerror=alert(1)> hi'); await b.sees('<img src=x onerror=alert(1)> hi');
     await b.say('hello from a phone'); await a.sees('hello from a phone');
     await a.shot('chat-desktop'); await b.shot('chat-mobile');
   });
+  await step('a call that lost its connection finds a new one', async () => {
+    const ufrag = `pc.remoteDescription.sdp.match(/ice-ufrag:(.*)/)[1]`, before = await a.eval(ufrag);
+    // Chrome can't be made to lose the network on cue, so pretend it said so.
+    for (const p of [a, b]) await p.eval(`Object.defineProperty(pc, 'connectionState', { value: 'failed', configurable: true });
+      pc.onconnectionstatechange(); delete pc.connectionState; document.getElementById('stage-status').textContent`)
+      .then((status) => assert.equal(status, 'Reconnecting video…'));
+    await a.until(`${ufrag} !== '${before}'`, 'ICE restarts');
+    for (const p of [a, b]) await p.eval('pc.onconnectionstatechange()');
+    await a.playing(); await b.playing();
+  });
   await step('20 skips, clean call every time', async () => {
-    for (let i = 0; i < 20; i++) {
-      const [x, y] = i % 2 ? [a, b] : [b, a];
-      await x.click('next'); await x.click('next'); // second press confirms
-      await y.state('ended'); await y.click('next');
-      await x.state('chatting'); await y.state('chatting');
-      await x.playing(); await y.playing();
+    // Four people, because two who just met aren't paired again while there is someone else.
+    const c = await open(), d = await open();
+    await c.click('start-video'); await d.click('start-video');
+    await c.state('chatting'); await d.state('chatting');
+    let pairs = [[a, b], [c, d]];
+    for (let i = 0; i < 10; i++) {
+      const [[w, x], [y, z]] = pairs;
+      for (const [p, q] of [[w, x], [y, z]]) {
+        await p.click('next'); await p.click('next'); // second press confirms
+        await q.state('ended');
+      }
+      await z.click('next'); await x.click('next'); // w and y are together by now
+      for (const p of [w, x, y, z]) await p.state('chatting');
+      await Promise.all([w, x, y, z].map((p) => p.playing()));
+      pairs = [[y, w], [x, z]];
       await sleep(1500); // stay under the 30-per-minute limit, like a person would
     }
+    await c.close(); await d.close();
+    for (const p of [a, b]) { await p.state('ended'); await p.click('next'); }
+    await a.state('chatting'); await b.state('chatting');
   });
   await step('a half-typed message does not reach the next stranger', async () => {
     await a.eval(`document.getElementById('text').focus(); document.getElementById('text').value = 'my address is'`);
@@ -129,6 +173,9 @@ try {
   });
   await step('report ends the chat', async () => {
     await a.click('report'); await b.sees('Stranger has left'); await a.sees('Reported');
+    await a.click('next'); await b.click('next');
+    await sleep(8000); // the matching rule accepts anyone after 6 s, but not someone who was reported
+    assert.deepEqual([await a.eval('state'), await b.eval('state')], ['searching', 'searching']);
   });
   await step('stop releases the camera', async () => {
     await a.eval('window.held = localStream.getTracks()');

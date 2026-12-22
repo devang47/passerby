@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub type Id = u64;
 
 const LOOSEN: Duration = Duration::from_secs(3); // when the interest test is dropped
+const MAX_REPORTED: usize = 100; // remembered per person; older ones are forgotten
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -73,6 +74,8 @@ struct Waiter {
     lang: String,
     region: String,
     since: Instant,
+    last: Option<Id>,  // partner of the chat before
+    reported: Vec<Id>, // by this person, ever
 }
 
 /// Everyone waiting in one mode, by arrival number.
@@ -80,7 +83,7 @@ struct Waiter {
 struct Queue {
     waiters: BTreeMap<u64, Waiter>,
     /// Arrival numbers per interest, in order; "" lists those without any. Always short: people who
-    /// share an interest and are still waiting must all speak different languages.
+    /// share an interest and are still waiting speak different languages, or just met.
     by_tag: HashMap<String, Vec<u64>>,
 }
 
@@ -88,8 +91,12 @@ struct Queue {
 #[derive(Default)]
 pub struct Hub {
     pub notes: Vec<Note>, // in the order to deliver them
-    online: usize,
+    pub online: usize,
     partner: HashMap<Id, Id>,
+    last: HashMap<Id, Id>, // like `partner`, but stays when the chat ends
+    // ponytail: ids last as long as a connection, so reloading the page gets around a report.
+    // Remembering longer takes an identity, which this app doesn't have.
+    reported: HashMap<Id, Vec<Id>>,
     waiting: [Queue; 2],             // indexed by Mode
     place: HashMap<Id, (Mode, u64)>, // in `waiting`
     arrivals: u64,
@@ -104,6 +111,8 @@ impl Hub {
 
     pub fn gone(&mut self, id: Id) {
         self.leave(id);
+        self.last.remove(&id);
+        self.reported.remove(&id);
         self.online = self.online.saturating_sub(1); // a shutdown may have reset it to 0 already
     }
 
@@ -146,6 +155,8 @@ impl Hub {
                         lang,
                         region,
                         since: now,
+                        last: self.last.get(&id).copied(),
+                        reported: self.reported.get(&id).cloned().unwrap_or_default(),
                     },
                     mode,
                     now,
@@ -153,7 +164,12 @@ impl Hub {
             }
             ClientMsg::Leave => self.leave(id),
             ClientMsg::Report => {
-                if self.partner.contains_key(&id) {
+                if let Some(&other) = self.partner.get(&id) {
+                    let reported = self.reported.entry(id).or_default();
+                    if reported.len() == MAX_REPORTED {
+                        reported.remove(0);
+                    }
+                    reported.push(other);
                     self.reports += 1;
                     println!("report total={} online={}", self.reports, self.online);
                     self.leave(id);
@@ -203,6 +219,7 @@ impl Hub {
             .collect();
         for (me, other, initiator) in [(a.id, b.id, true), (b.id, a.id, false)] {
             self.partner.insert(me, other);
+            self.last.insert(me, other);
             self.tell(me, ServerMsg::Online { n: self.online });
             self.notes.push(Note {
                 to: me,
@@ -308,11 +325,14 @@ fn acceptable(a: &Waiter, b: &Waiter, waited: Duration) -> bool {
             || b.interests.is_empty()
             || a.interests.iter().any(|t| b.interests.contains(t))
     };
-    match waited.as_secs() {
-        0..3 => lang && interest(),
-        3..6 => lang,
-        _ => true,
-    }
+    let just_met = a.last == Some(b.id) || b.last == Some(a.id);
+    let reported = a.reported.contains(&b.id) || b.reported.contains(&a.id);
+    !reported
+        && match waited.as_secs() {
+            0..3 => !just_met && lang && interest(),
+            3..6 => !just_met && lang,
+            _ => true,
+        }
 }
 
 /// "Europe/Paris" and "Europe/Rome" count as the same region.
@@ -379,10 +399,39 @@ mod tests {
 
         // Disconnecting mid-chat does the same.
         find(&mut hub, 1, Mode::Text, &[], "", now);
-        find(&mut hub, 2, Mode::Text, &[], "", now);
+        find(&mut hub, 3, Mode::Text, &[], "", now);
         inbox(&mut hub, 1);
-        hub.gone(2);
+        hub.gone(3);
         assert_eq!(inbox(&mut hub, 1), [ServerMsg::Left]);
+    }
+
+    #[test]
+    fn who_you_just_met_comes_last_and_who_you_reported_never() {
+        let (mut hub, now) = (Hub::default(), Instant::now());
+        let at = |secs| now + Duration::from_secs(secs);
+        // Whether these two get paired, when everyone searches at `now` and it is `secs` later.
+        let meet = |hub: &mut Hub, ids: &[Id], secs| {
+            for id in ids {
+                find(hub, *id, Mode::Text, &[], "", now);
+            }
+            hub.tick(at(secs));
+            hub.partner.get(&1) == Some(&2)
+        };
+        assert!(meet(&mut hub, &[1, 2], 0));
+        assert!(!meet(&mut hub, &[1, 2], 5)); // they were just together
+        assert!(meet(&mut hub, &[1, 2], 6)); // but nobody else is around
+
+        assert!(!meet(&mut hub, &[1, 2, 3], 0));
+        assert_eq!(hub.partner.get(&1), Some(&3)); // a new face right away
+        assert!(meet(&mut hub, &[3, 1, 2], 0)); // 1 has just met 3 now, so 2 is fine again
+
+        // After a report they don't meet, whoever searches first.
+        hub.client(1, ClientMsg::Report, now);
+        assert!(!meet(&mut hub, &[1, 2], 60));
+        assert!(!meet(&mut hub, &[2, 1], 60));
+
+        hub.gone(1);
+        assert!(!hub.reported.contains_key(&1) && !hub.last.contains_key(&1));
     }
 
     #[test]
@@ -502,7 +551,17 @@ mod tests {
                     hub.gone(id);
                 }
                 _ => {
+                    // Some have met or reported someone who is waiting now.
+                    let mut known = |of: usize| match simple.0.len() {
+                        n if n > 0 && rand(of) == 0 => Some(simple.0[rand(n)].id),
+                        _ => None,
+                    };
+                    let (last, reported) = (known(3), Vec::from_iter(known(5)));
+                    hub.last.extend(last.map(|other| (step, other)));
+                    hub.reported.insert(step, reported.clone());
                     let waiter = |tags: Vec<usize>, lang: usize, region: usize| Waiter {
+                        last,
+                        reported: reported.clone(),
                         id: step,
                         interests: tags.iter().map(|t| t.to_string()).collect(),
                         lang: ["", "en", "es", "hi", "pt", "fr", "de", "ru"][lang].into(),

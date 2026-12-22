@@ -6,7 +6,7 @@ mod ws;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{ConnectInfo, FromRequestParts, Request, State};
@@ -73,6 +73,7 @@ fn router(app: App) -> Router {
     Router::new()
         .route("/ws", get(ws))
         .route("/ice", get(ice))
+        .route("/online", get(online))
         .with_state(app)
         .fallback_service(ServeDir::new(
             env("WEB_DIR").unwrap_or_else(|| "web".into()),
@@ -96,8 +97,11 @@ async fn ws(
     let (Some(upgrade), Some(key)) = (upgrade, parts.headers.get(header::SEC_WEBSOCKET_KEY)) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    if !net::same_origin(&parts.headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let ip = net::client_ip(peer.ip(), &parts.headers, app.trust_proxy);
-    let slot = app.slots.take(ip);
+    let slot = app.slots.take(ip, Instant::now());
     tokio::spawn(async move {
         let Ok(upgraded) = upgrade.await else { return };
         let parts = upgraded
@@ -138,7 +142,15 @@ async fn ice(
     )
 }
 
+async fn online(State(app): State<App>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "n": app.loops.online() }))
+}
+
 async fn security_headers(mut res: Response) -> Response {
+    // Ask every time whether a file changed, or people keep running an old app.js after a deploy.
+    res.headers_mut()
+        .entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("no-cache"));
     for (name, value) in [
         (
             "content-security-policy",
@@ -181,10 +193,13 @@ async fn serve(listener: TcpListener, app: App, stop: impl Future<Output = ()>) 
             },
         };
         let slot = match &slots {
-            Some(slots) => match slots.take(net::client_ip(peer.ip(), &HeaderMap::new(), false)) {
-                None => continue, // hangs up
-                slot => slot,
-            },
+            Some(slots) => {
+                let ip = net::client_ip(peer.ip(), &HeaderMap::new(), false);
+                match slots.take(ip, Instant::now()) {
+                    None => continue, // hangs up
+                    slot => slot,
+                }
+            }
             None => None,
         };
         // Without this, two small frames in a row (`online`, `matched`) stall 40 ms on a delayed ACK.
@@ -533,6 +548,16 @@ mod tests {
         next(&mut b, "left").await; // b, which read nothing until now, is still connected
     }
 
+    #[tokio::test]
+    async fn a_flood_without_a_partner_is_cut_off_too() {
+        let (url, _loops) = start(10, Duration::from_secs(30)).await;
+        let mut ws = connect(&url).await;
+        for _ in 0..4 {
+            send(&mut ws, big_signal()).await;
+        }
+        assert_eq!(close_code(&mut ws).await, 4008);
+    }
+
     async fn raw(url: &str, request: &[u8]) -> TcpStream {
         let mut tcp = TcpStream::connect(&url[5..url.len() - 3]).await.unwrap();
         tcp.write_all(request).await.unwrap();
@@ -581,6 +606,7 @@ mod tests {
         };
         let page = read_until(&mut tcp, "</html>\n").await;
         assert!(page.starts_with("http/1.1 200 ") && page.contains("content-security-policy: "));
+        assert!(page.contains("cache-control: no-cache"));
         tcp.write_all(b"GET /ice HTTP/1.1\r\nHost: x\r\n\r\n")
             .await
             .unwrap();
@@ -591,10 +617,17 @@ mod tests {
         );
         tcp.write_all(HANDSHAKE.as_bytes()).await.unwrap();
         read_until(&mut tcp, r#"{"t":"online","n":1}"#).await;
+        let mut other = raw(&url, b"GET /online HTTP/1.1\r\nHost: x\r\n\r\n").await;
+        read_until(&mut other, r#"{"n":1}"#).await;
 
         for (change, status) in [
             (("Version: 13", "Version: 8"), "400"),
             (("GET", "POST"), "405"),
+            (
+                ("Host: x", "Host: x\r\nOrigin: https://evil.example"),
+                "403",
+            ),
+            (("Host: x", "Host: x\r\nOrigin: https://x"), "101"),
         ] {
             let mut tcp = raw(&url, HANDSHAKE.replace(change.0, change.1).as_bytes()).await;
             let mut buf = [0; 12];

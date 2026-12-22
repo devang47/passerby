@@ -122,6 +122,11 @@ impl Loops {
         self.inboxes[i].push(Item::New(TcpStream::from_std(tcp), early, slot));
     }
 
+    /// How many people are connected.
+    pub fn online(&self) -> usize {
+        self.hub.lock().unwrap().online
+    }
+
     /// Closes every connection.
     pub fn shutdown(&self) {
         *self.hub.lock().unwrap() = Hub::default();
@@ -363,14 +368,15 @@ impl Loop {
                 return true;
             }
         };
+        let mut frame = Vec::with_capacity(128);
+        ws::put_json(&mut frame, &relayed);
+        // Counted after encoding, which can make a frame several times longer. Without a partner it
+        // counts too, or someone alone could keep us busy with frames that go nowhere.
+        if !conn.limits.allow_relay(frame.len(), now) {
+            self.send(slot, ws::TOO_FAST);
+            return false;
+        }
         if let Some(to) = conn.partner {
-            let mut frame = Vec::with_capacity(128);
-            ws::put_json(&mut frame, &relayed);
-            // Counted after encoding, which can make a frame several times longer.
-            if !conn.limits.allow_relay(frame.len(), now) {
-                self.send(slot, ws::TOO_FAST);
-                return false;
-            }
             if loop_of(to) != me {
                 self.loops.inboxes[loop_of(to)].push(Item::Relay {
                     from: id,

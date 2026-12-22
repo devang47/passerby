@@ -39,7 +39,7 @@ src/
   ws.rs            WebSocket framing
   session.rs       input checks and rate limits
   matchmaker.rs    pure matching logic
-  net.rs           per-IP cap, TURN credentials
+  net.rs           per-IP caps, origin check, TURN credentials
 examples/loadtest.rs  fake clients for M5
 tests/e2e/browser.mjs  real-Chrome test
 deploy/            compose stack, load test script
@@ -70,7 +70,7 @@ Server to client:
 
 | `t` | Fields | Meaning |
 |---|---|---|
-| `online` | `n` | Connected user count. Sent on connect and with each match |
+| `online` | `n` | Connected user count. Sent on connect and with each match. `GET /online` returns it too, as `{"n"}`; the page asks every 30 s |
 | `matched` | `initiator`: bool; `common`: string[] | Paired. Exactly one side gets `initiator: true` and creates the WebRTC offer |
 | `msg`, `typing`, `signal` | as above | Relayed from the partner |
 | `left` | none | Partner left or disconnected |
@@ -84,6 +84,7 @@ Frames that are invalid, oversized, or sent in the wrong state are dropped silen
 **Matchmaker.** A plain struct behind a mutex, locked only for connect, find, leave, report and disconnect. It returns notes (`online`, `matched`, `left`) that are put in the loops' inboxes while the lock is held, so every client sees them in the order they were decided. State:
 
 - `partner: HashMap<Id, Id>`
+- `last: HashMap<Id, Id>`, the partner of the most recent chat, and `reported: HashMap<Id, Vec<Id>>`. Both go when the person disconnects
 - `waiting: [Queue; 2]`, one per mode: a `BTreeMap` of waiters by arrival number, and an index from interest to arrival numbers. `Waiter` holds id, interests, lang, region, and the time it joined.
 - `place: HashMap<Id, (Mode, arrival number)>`, to find someone who leaves
 
@@ -91,9 +92,11 @@ Frames that are invalid, oversized, or sent in the wrong state are dropped silen
 
 | Waited | Accept a partner who |
 |---|---|
-| 0–3 s | shares an interest and the language (skip the interest test if either side has none) |
-| 3–6 s | shares the language |
+| 0–3 s | shares an interest and the language (skip the interest test if either side has none), and isn't who one of them just talked to |
+| 3–6 s | shares the language, and isn't who one of them just talked to |
 | over 6 s | is anyone |
+
+Two people are never paired again after one of them reported the other. This is by connection, so reloading the page gets around it.
 
 A language of `""` matches every language. Among acceptable waiters, prefer one in the same region (the part of the timezone before `/`, e.g. `Asia`). If nobody is acceptable, the user is appended to the queue. A 1-second tick compares everyone with those who have waited over 3 s, so two waiting users pair up once their constraints loosen. Younger pairs were already compared under the same rule.
 
@@ -144,9 +147,10 @@ The server faces the open internet, so every limit here is enforced server-side.
 - [x] Frame size cap: 64 KB for `signal`, 8 KB for everything else
 - [x] Field limits: `text` at most 2000 chars; at most 8 interests of 24 chars, lowercased and trimmed; `lang` exactly 2 ASCII letters or empty
 - [x] Per-connection rate limits, as token buckets: messages 20 at once then 4/s; `find` 15 at once then 30/min (10/min would have cut off someone skipping quickly); `signal` 300 at once then 60/s. Exceeding one closes the socket with code 4008
-- [x] What one client may push to its partner: 192 KB at once, then 32 KB/s. Less than the partner's outbox holds, so nobody can get someone else cut off as "too slow"
+- [x] What one client may push to its partner: 192 KB at once, then 32 KB/s, counted without a partner too. Less than the partner's outbox holds, so nobody can get someone else cut off as "too slow"
 - [x] Plain HTTP: 60 s per connection, and ten times the per-IP cap when no proxy is in front
-- [x] Per-IP connection cap (start at 10). Over it, the socket is closed with code 4029
+- [x] Per-IP connection cap (start at 10), and new connections at most 20 at once then 10/min, so that reconnecting doesn't reset the limits above. Over either, the socket is closed with code 4029
+- [x] Handshakes that a browser makes for another website are refused (`Origin` differs from `Host`)
 - [x] Ping every 30 s; drop connections that miss two pongs
 - [x] Bounded outbound channels; a client that cannot keep up is disconnected, never buffered without limit
 - [x] Graceful shutdown on SIGTERM
