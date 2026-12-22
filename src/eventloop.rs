@@ -10,6 +10,7 @@
 
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
+use std::net::Shutdown;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -172,6 +173,7 @@ struct Conn {
     limits: Limits,
     seen: Instant,
     ping_next: bool,
+    closing: bool, // see `hang_up`
     _slot: Slot,
 }
 
@@ -264,6 +266,7 @@ impl Loop {
             limits: Limits::new(self.now),
             seen: self.now,
             ping_next: false,
+            closing: false,
             _slot: slot,
         });
         self.checks.push_back((self.now + self.ping_every / 2, id));
@@ -275,7 +278,26 @@ impl Loop {
 
     fn close(&mut self, slot: usize) {
         let conn = self.conns.remove(slot);
-        self.loops.hub(self.me, |hub| hub.gone(conn.id));
+        if !conn.closing {
+            self.loops.hub(self.me, |hub| hub.gone(conn.id));
+        }
+    }
+
+    /// Ends our side and ignores what still comes in, until the client closes or time runs out.
+    /// Closing a socket that has unread data resets it, and the client may then never see why.
+    /// False means it's already gone.
+    fn hang_up(&mut self, slot: usize) -> bool {
+        let conn = &mut self.conns[slot];
+        if !conn.outbox.is_empty() || conn.tcp.shutdown(Shutdown::Write).is_err() {
+            self.close(slot);
+            return false;
+        }
+        conn.closing = true;
+        conn.partner = None;
+        let id = conn.id;
+        self.stalled.push_back((self.now + SEND_TIMEOUT, id));
+        self.loops.hub(self.me, |hub| hub.gone(id));
+        true
     }
 
     /// `drain` keeps going until the socket is empty or closed. Otherwise a read that doesn't fill the
@@ -284,8 +306,8 @@ impl Loop {
         loop {
             match self.conns[slot].tcp.read(buf) {
                 Ok(n) if n > 0 => {
-                    if !self.feed(slot, &mut buf[..n]) {
-                        return self.close(slot);
+                    if !self.feed(slot, &mut buf[..n]) && !self.hang_up(slot) {
+                        return;
                     }
                     if n == buf.len() {
                         return self.unread.push(self.conns[slot].id); // let others have a turn
@@ -303,6 +325,9 @@ impl Loop {
 
     /// False means hang up.
     fn feed(&mut self, slot: usize, data: &mut [u8]) -> bool {
+        if self.conns[slot].closing {
+            return true;
+        }
         let mut decoder = std::mem::take(&mut self.conns[slot].decoder);
         let ok = decoder.feed(data, |frame| self.frame(slot, frame));
         self.conns[slot].decoder = decoder;
@@ -365,6 +390,9 @@ impl Loop {
     /// can't keep up is disconnected. False means hang up.
     fn send(&mut self, slot: usize, mut bytes: &[u8]) -> bool {
         let conn = &mut self.conns[slot];
+        if conn.closing {
+            return true;
+        }
         if conn.outbox.is_empty() {
             match write(&mut conn.tcp, bytes) {
                 Some(n) if n == bytes.len() => return true,
@@ -410,7 +438,7 @@ impl Loop {
                 }
                 Item::Early(id, bytes) => {
                     if self.conn(id).is_some() && !self.feed(slot_of(id), &mut bytes.to_vec()) {
-                        self.close(slot_of(id));
+                        self.hang_up(slot_of(id));
                     }
                     continue;
                 }
@@ -474,10 +502,9 @@ impl Loop {
         {
             self.stalled.pop_front();
             let now = self.now;
-            if self
-                .conn(id)
-                .is_some_and(|c| !c.outbox.is_empty() && c.outbox_since + SEND_TIMEOUT <= now)
-            {
+            if self.conn(id).is_some_and(|c| {
+                c.closing || !c.outbox.is_empty() && c.outbox_since + SEND_TIMEOUT <= now
+            }) {
                 self.close(slot_of(id));
             }
         }

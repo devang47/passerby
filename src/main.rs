@@ -386,6 +386,21 @@ mod tests {
         assert_eq!(close_code(&mut ws).await, 4008);
     }
 
+    /// Closing a socket that is still being sent to resets it, which can lose the explanation.
+    #[tokio::test]
+    async fn a_flood_in_progress_does_not_lose_the_explanation() {
+        let (url, _loops) = start(10, Duration::from_secs(30)).await;
+        let pings = b"\x89\x80\0\0\0\0".repeat(30);
+        let mut tcp = raw(&url, &[HANDSHAKE.as_bytes(), &pings].concat()).await;
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tcp.write_all(&pings).await.unwrap();
+        }
+        let mut got = Vec::new();
+        tcp.read_to_end(&mut got).await.unwrap();
+        assert!(got.ends_with(ws::TOO_FAST));
+    }
+
     #[tokio::test]
     async fn silent_clients_are_dropped_and_live_ones_kept() {
         let (url, _loops) = start(10, Duration::from_millis(200)).await;
