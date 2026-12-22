@@ -39,12 +39,14 @@ services:
       TURN_SECRET: ${TURN_SECRET}
       PUBLIC_IP: ${PUBLIC_IP:?set it in .env}
     # Pin the relay to the address this server uses for the internet. Left alone, coturn also picks
-    # Docker's bridge address, and the calls that land on it never connect.
+    # Docker's bridge address, and the calls that land on it never connect. On a cloud server that
+    # address is a private one, which the config refuses, so it is allowed here: when both sides
+    # need the relay, it talks to itself.
     entrypoint: [sh, -c]
     command:
       - |
         ip=$$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
-        exec turnserver -c /etc/coturn/turnserver.conf --relay-ip="$$ip" --external-ip="$$PUBLIC_IP/$$ip" \
+        exec turnserver -c /etc/coturn/turnserver.conf --relay-ip="$$ip" --external-ip="$$PUBLIC_IP/$$ip" --allowed-peer-ip="$$ip" \
           --realm="$$DOMAIN" --static-auth-secret="$$TURN_SECRET"
 
 volumes:
