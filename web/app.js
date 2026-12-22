@@ -8,9 +8,15 @@ const $ = (id) => document.getElementById(id);
 const DEMO = location.protocol === 'file:' || new URLSearchParams(location.search).has('demo');
 const MAX_TAGS = 8, MAX_TAG_LEN = 24, MAX_MSG = 2000;
 
+// Why the server hung up, by close code.
+const REFUSALS = {
+  4008: 'That was a bit fast, so the server hung up. Wait a few seconds, then start a new chat.',
+  4029: 'Too many people are connected from your network right now. Try again later.',
+};
+
 let ws = null, pc = null, signals = Promise.resolve(), localStream = null;
 let mode = 'video', state = 'idle', tags = [];
-let retryTimer, armTimer, typingTimer, lastTypingSent = 0, retries = 0;
+let retryTimer, armTimer, typingTimer, videoTimer, lastTypingSent = 0, retries = 0;
 let rtcConfig = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] }, rtcConfigAt = 0;
 
 // ---------- interests ----------
@@ -48,10 +54,13 @@ function commitTagInput() {
 }
 
 $('tag-input').addEventListener('keydown', (e) => {
+  if (e.isComposing || e.keyCode === 229) return; // Enter is picking a word in a Japanese or Chinese keyboard
   if (e.key === 'Enter' || e.key === ',') { e.preventDefault(); commitTagInput(); }
   else if (e.key === 'Backspace' && !e.target.value && tags.length) { tags.pop(); saveTags(); }
 });
 $('tag-input').addEventListener('blur', commitTagInput);
+// Keeps the focus where it is. Adding the last tag on blur can push the button away from under the click.
+document.querySelector('.actions').onmousedown = (e) => e.preventDefault();
 
 // ---------- chat log ----------
 
@@ -87,9 +96,17 @@ function connect() {
   ws = sock;
   sock.onopen = find;
   sock.onmessage = (e) => handle(JSON.parse(e.data));
-  sock.onclose = () => {
-    if (ws !== sock || state === 'idle') return;
+  sock.onclose = (e) => {
+    if (ws !== sock) return; // we closed it ourselves
+    ws = null;
+    if (state === 'ended') return; // never puts anyone back in the queue who didn't ask
     closePeer();
+    $('typing').hidden = true;
+    const refused = REFUSALS[e.code];
+    if (refused || state === 'chatting') {
+      setState('ended', refused || 'Connection lost. The chat is over.');
+      return;
+    }
     setState('searching', "Can't reach the server. Retrying…");
     // Backoff with jitter, so a server restart doesn't bring everyone back in the same instant.
     const wait = Math.min(30000, 1000 * 2 ** retries++) * (0.5 + Math.random() / 2);
@@ -101,6 +118,7 @@ function find() {
   closePeer();
   if (mode === 'video') loadIce(); // refreshes in the background when the relay login is old
   $('log').replaceChildren();
+  $('text').value = ''; // a message meant for the last stranger must not reach the next one
   $('typing').hidden = true;
   setState('searching', 'Looking for someone…');
   send({
@@ -123,8 +141,8 @@ function handle(m) {
         : "You're talking to a stranger. Say hi.");
       if (mode === 'video') {
         $('stage-status').textContent = 'Connecting video…';
-        if (DEMO) $('remote').srcObject = localStream;
-        else startPeer(!!m.initiator);
+        if (DEMO) $('remote').srcObject = new MediaStream(localStream.getVideoTracks()); // no echo of your own voice
+        else try { startPeer(!!m.initiator); } catch (e) { console.warn(e); noVideo(); }
       }
       $('text').focus();
       break;
@@ -147,8 +165,8 @@ function handle(m) {
       closePeer();
       $('typing').hidden = true;
       addLine('sys', 'Stranger has left.');
+      // The focus stays off "New chat": someone still typing would start one with the space bar.
       setState('ended', 'Chat ended.');
-      $('next').focus();
       break;
     case 'online':
       retries = 0;
@@ -168,18 +186,25 @@ async function loadIce() {
   } catch (e) { console.warn(e); }
 }
 
+function noVideo() {
+  clearTimeout(videoTimer);
+  delete $('chat').dataset.live;
+  if ($('stage-status').textContent === 'No video') return; // said so already
+  $('stage-status').textContent = 'No video';
+  addLine('sys', "Video couldn't connect on this network. You can still chat by text.");
+}
+
 function startPeer(initiator) {
   const peer = pc = new RTCPeerConnection(rtcConfig);
   localStream.getTracks().forEach((track) => peer.addTrack(track, localStream));
   peer.ontrack = (e) => { $('remote').srcObject = e.streams[0]; };
   peer.onicecandidate = (e) => { if (e.candidate && pc === peer) send({ t: 'signal', data: { ice: e.candidate } }); };
   peer.onconnectionstatechange = () => {
-    if (pc === peer && peer.connectionState === 'failed') {
-      delete $('chat').dataset.live;
-      $('stage-status').textContent = 'No video';
-      addLine('sys', "Video couldn't connect on this network. You can still chat by text.");
-    }
+    if (pc === peer && peer.connectionState === 'connected') clearTimeout(videoTimer);
+    if (pc === peer && peer.connectionState === 'failed') noVideo();
   };
+  // Without any usable network path the browser may never report a failure.
+  videoTimer = setTimeout(noVideo, 20000);
   if (initiator) {
     peer.createOffer()
       .then((offer) => peer.setLocalDescription(offer))
@@ -203,6 +228,7 @@ async function onSignal(peer, { sdp, ice }) {
 }
 
 function closePeer() {
+  clearTimeout(videoTimer);
   if (pc) pc.close();
   pc = null;
   signals = Promise.resolve();
@@ -253,11 +279,12 @@ function next() {
   if (state === 'searching') return;
   if (state === 'chatting' && !armTimer) {
     $('next').textContent = 'Sure?';
-    armTimer = setTimeout(disarm, 2500);
+    armTimer = setTimeout(disarm, 8000); // long enough for switch controls and screen readers
     return;
   }
-  if (state === 'chatting') send({ t: 'leave' });
-  find();
+  if (ws) return find(); // also ends the current chat
+  setState('searching', 'Connecting…');
+  connect();
 }
 
 function report() {
@@ -320,7 +347,8 @@ $('text').addEventListener('input', () => {
 });
 
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && !$('chat').hidden) next();
+  // Not while held down, and not when it cancels a word in a Japanese or Chinese keyboard.
+  if (e.key === 'Escape' && !e.repeat && !e.isComposing && e.keyCode !== 229 && !$('chat').hidden) next();
 });
 
 // ---------- demo stand-in for the server ----------

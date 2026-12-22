@@ -183,14 +183,18 @@ details.fine { margin-top: 8px; }
 .composer input { flex: 1; min-width: 0; }
 #next { min-width: 92px; }
 
-@media (max-width: 800px) {
+/* Stacked, except on a phone held sideways, where stacking leaves no room for messages. */
+@media (max-width: 800px) and (max-aspect-ratio: 1/1), (max-width: 560px) {
   .body { grid-template-columns: 1fr; grid-template-rows: minmax(180px, 40dvh) minmax(0, 1fr); }
   #chat[data-mode="text"] .body { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr); }
   .stage { margin: 8px; border-radius: 16px; }
   .panel, #chat[data-mode="text"] .panel { border: 0; }
-  .demo { display: none; }
+  .bar { flex-wrap: wrap; }
+  .demo { order: 1; width: 100%; }
   #send { padding: 0 14px; }
 }
+
+@media (max-width: 360px) { .online { display: none; } }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }

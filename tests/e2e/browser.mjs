@@ -10,7 +10,8 @@ import assert from 'node:assert/strict';
 
 const { SHOTS, RELAY } = process.env;
 const URL_ = process.env.URL || 'http://127.0.0.1:3100/';
-const CHROME = process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const CHROME = process.env.CHROME
+  || (process.platform === 'darwin' ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' : 'google-chrome');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const profile = mkdtempSync(join(tmpdir(), 'e2e-'));
 
@@ -113,6 +114,19 @@ try {
       await sleep(1500); // stay under the 30-per-minute limit, like a person would
     }
   });
+  await step('a half-typed message does not reach the next stranger', async () => {
+    await a.eval(`document.getElementById('text').focus(); document.getElementById('text').value = 'my address is'`);
+    await b.click('next'); await b.click('next'); await a.state('ended');
+    assert.notEqual(await a.eval('document.activeElement.id'), 'next');
+    await a.click('next'); await a.state('chatting'); await b.state('chatting');
+    assert.equal(await a.eval(`document.getElementById('text').value`), '');
+  });
+  await step('only two real presses of Esc skip', async () => {
+    const esc = (init) => a.eval(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', ...${JSON.stringify(init)} }))`);
+    await esc({ isComposing: true }); await esc({ isComposing: true });
+    await esc({}); await esc({ repeat: true });
+    assert.equal(await a.eval('state'), 'chatting');
+  });
   await step('report ends the chat', async () => {
     await a.click('report'); await b.sees('Stranger has left'); await a.sees('Reported');
   });
@@ -134,7 +148,23 @@ try {
   });
   if (server) await step('reconnects after a server restart', async () => {
     await stopServer(); await a.until(`document.getElementById('status').textContent.includes('Retrying')`);
-    startServer(); await b.click('next'); await a.state('chatting');
+    startServer(); await a.until('ws && ws.readyState === 1');
+    await sleep(1500);
+    assert.equal(await b.eval('state'), 'ended'); // b's chat was over, so b must ask for a new one
+    await b.click('next'); await a.state('chatting');
+  });
+  if (server) await step('a server restart ends a live chat, without a new stranger', async () => {
+    await stopServer(); await a.state('ended'); await b.state('ended');
+    startServer(); await sleep(1500);
+    assert.equal(await a.eval('state'), 'ended');
+    await a.click('next'); await b.click('next'); await b.state('chatting');
+  });
+  await step('flooding is explained', async () => {
+    if (await b.eval('state') === 'ended') await b.click('next');
+    await a.state('chatting'); await b.state('chatting');
+    await b.eval(`for (let i = 0; i < 30; i++) send({ t: 'typing' })`);
+    await b.until(`document.getElementById('status').textContent.includes('a bit fast')`);
+    await a.sees('Stranger has left');
   });
   assert.deepEqual(problems, [], 'no page errors or CSP violations');
   console.log('all passed');
