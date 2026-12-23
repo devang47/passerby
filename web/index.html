@@ -21,12 +21,11 @@
     <p class="lede">One click, one stranger. No account, nothing stored.</p>
 
     <form id="setup">
-      <label for="tag-input">Interests <span class="hint">optional, up to 8</span></label>
-      <div class="tags" id="tags">
-        <input id="tag-input" type="text" autocomplete="off" autocapitalize="none"
-               placeholder="music, rust, football…" aria-describedby="tag-help">
-      </div>
-      <p class="help" id="tag-help">Put a comma between them, or press Enter. We look for someone who shares one first.</p>
+      <fieldset class="pills" id="interests" aria-describedby="tag-help">
+        <legend>Interests <span class="hint" id="tag-count"></span></legend>
+      </fieldset>
+      <div id="suggestions"></div>
+      <p class="help" id="tag-help">Pick a category for more specific ones. We look for someone who shares one first.</p>
 
       <label for="lang">Language</label>
       <select id="lang">

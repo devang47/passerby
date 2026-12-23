@@ -137,12 +137,12 @@ function setup(id) {
   d.querySelector('.media').before(l);
   w.eval(`window.__set = (s) => {
     $('home').hidden = !!s.state; $('chat').hidden = !s.state;
-    if (!s.state) { tags = s.tags || []; renderTags(); $('tag-input').value = s.typing || ''; $('lang').value = 'en'; return; }
+    if (!s.state) { tags = s.tags || []; renderTags(); $('lang').value = 'en'; return; }
     $('chat').dataset.mode = mode = s.mode; setState(s.state, s.status); $('demo').hidden = true;
     if (s.stage) $('stage-status').textContent = s.stage;
     if (s.live) $('chat').dataset.live = ''; else delete $('chat').dataset.live;
     $('log').replaceChildren(); $('typing').hidden = !s.theyType; $('text').value = s.draft || '';
-    $('online').textContent = s.online || ''; if (s.next) $('next').textContent = s.next;
+    document.querySelector('#chat .online').textContent = s.online || ''; if (s.next) $('next').textContent = s.next;
     for (const m of s.msgs || []) { addLine(m.cls, m.text); const e = $('log').lastChild, a = m.a;
       e.style.opacity = a; e.style.transform = 'translateY(' + (1 - a) * 14 + 'px) scale(' + (0.94 + 0.06 * a) + ')'; }
     document.querySelector('.pulse').style.cssText = 'transform:scale(' + (1 + 0.8 * s.pulse) + ');opacity:' + (1 - 0.65 * s.pulse);

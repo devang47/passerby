@@ -86,25 +86,27 @@ h1 {
 }
 .lede { color: var(--muted); font-size: 1.1rem; margin: 12px 0 32px; }
 
-label { display: block; font-size: 14px; font-weight: 600; margin: 20px 0 6px; }
+label, legend { display: block; font-size: 14px; font-weight: 600; margin: 20px 0 6px; }
 .hint { color: var(--muted); font-weight: 400; margin-left: 4px; }
 .help { color: var(--muted); font-size: 13px; margin-top: 6px; }
 
-.tags {
-  display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
-  background: var(--surface);
-  border: 1px solid var(--border); border-radius: var(--radius);
-  padding: 6px;
+fieldset { border: 0; padding: 0; min-width: 0; }
+legend { padding: 0; }
+.pills { display: flex; flex-wrap: wrap; gap: 6px; }
+#suggestions fieldset { margin-top: 14px; }
+#suggestions legend { color: var(--muted); font-size: 13px; font-weight: 400; margin-top: 0; }
+.pill {
+  display: flex; align-items: center; position: relative;
+  min-height: 40px; margin: 0; padding: 0 13px;
+  font-weight: 500;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 20px;
+  cursor: pointer; user-select: none;
 }
-.tags:focus-within { outline: 2px solid var(--text); outline-offset: 2px; }
-.tags input { flex: 1; min-width: 120px; min-height: 36px; border: 0; padding: 0 8px; background: none; outline: none; }
-.chip {
-  font: inherit; font-size: 14px; color: var(--text);
-  min-height: 36px; padding: 0 10px;
-  background: var(--raised); border: 0; border-radius: 9px;
-  cursor: pointer;
-}
-.chip::after { content: " ×"; color: var(--muted); }
+.pill:hover { background: var(--raised); }
+.pill input { position: absolute; inset: 0; opacity: 0; cursor: inherit; } /* still there for keyboards and screen readers */
+.pill:has(:checked) { background: var(--text); color: var(--bg); border-color: transparent; }
+.pill:has(:disabled) { opacity: 0.45; cursor: default; }
+.pill:has(:focus-visible) { outline: 2px solid var(--text); outline-offset: 2px; }
 
 .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 28px; }
 .error { color: var(--danger); font-size: 14px; margin-top: 12px; min-height: 1.5em; }

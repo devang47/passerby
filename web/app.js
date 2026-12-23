@@ -6,7 +6,22 @@ const $ = (id) => document.getElementById(id);
 
 // Demo mode: no server needed. On when opened as a file or with ?demo in the URL.
 const DEMO = location.protocol === 'file:' || new URLSearchParams(location.search).has('demo');
-const MAX_TAGS = 8, MAX_TAG_LEN = 24, MAX_MSG = 2000;
+const MAX_TAGS = 8, MAX_MSG = 2000;
+
+// Categories, and what to suggest once one is picked. Both are sent as interests, so people who only
+// share a category still find each other. No name may appear twice, or be over 24 characters.
+const INTERESTS = {
+  music: ['pop', 'hip hop', 'rock', 'jazz', 'k-pop', 'electronic'],
+  movies: ['comedy', 'horror', 'sci-fi', 'anime', 'documentaries', 'series'],
+  gaming: ['minecraft', 'shooters', 'rpgs', 'strategy', 'mobile games', 'chess'],
+  sports: ['football', 'cricket', 'basketball', 'tennis', 'gym', 'running'],
+  tech: ['programming', 'rust', 'ai', 'startups', 'gadgets', 'web design'],
+  art: ['drawing', 'photography', 'fashion', 'dance', 'writing', 'tattoos'],
+  books: ['fantasy', 'poetry', 'manga', 'history', 'philosophy', 'self-help'],
+  food: ['cooking', 'baking', 'coffee', 'street food', 'vegan', 'spicy food'],
+  travel: ['backpacking', 'hiking', 'languages', 'road trips', 'beaches', 'city trips'],
+  life: ['just chatting', 'pets', 'studying', 'work', 'relationships', 'astrology'],
+};
 
 // Why the server hung up, by close code.
 const REFUSALS = {
@@ -21,52 +36,41 @@ let rtcConfig = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] }, rtcC
 
 // ---------- interests ----------
 
-// Cuts between whole characters: half an emoji is invalid text, and the server ignores a `find` with that.
-const cleanTag = (s) => [...String(s).trim().toLowerCase().replace(/\s+/g, ' ')].slice(0, MAX_TAG_LEN).join('').trim();
-
-function renderTags() {
-  const box = $('tags');
-  box.querySelectorAll('.chip').forEach((c) => c.remove());
-  for (const tag of tags) {
-    const chip = document.createElement('button');
-    chip.type = 'button';
-    chip.className = 'chip';
-    chip.textContent = tag;
-    chip.setAttribute('aria-label', `Remove ${tag}`);
-    chip.onclick = () => { tags = tags.filter((t) => t !== tag); saveTags(); };
-    box.insertBefore(chip, $('tag-input'));
+function addPills(box, names) {
+  for (const name of names) {
+    const label = document.createElement('label'), input = document.createElement('input');
+    label.className = 'pill';
+    input.type = 'checkbox';
+    input.value = name;
+    input.onchange = () => {
+      const dropped = [name, ...(INTERESTS[name] || [])]; // a category takes its tags with it
+      tags = input.checked ? [...tags, name] : tags.filter((t) => !dropped.includes(t));
+      try { localStorage.setItem('tags', JSON.stringify(tags)); } catch { /* private mode: fine */ }
+      renderTags();
+    };
+    label.append(input, name);
+    box.append(label);
   }
 }
 
-function saveTags() {
-  try { localStorage.setItem('tags', JSON.stringify(tags)); } catch { /* private mode: fine */ }
-  renderTags();
+addPills($('interests'), Object.keys(INTERESTS));
+for (const [category, names] of Object.entries(INTERESTS)) {
+  const group = document.createElement('fieldset'), title = document.createElement('legend');
+  group.className = 'pills';
+  group.dataset.of = title.textContent = category;
+  group.append(title);
+  addPills(group, names);
+  $('suggestions').append(group);
 }
 
-function addTag(raw) {
-  const tag = cleanTag(raw);
-  if (tag && !tags.includes(tag) && tags.length < MAX_TAGS) { tags.push(tag); saveTags(); }
+function renderTags() {
+  for (const input of document.querySelectorAll('.pill input')) {
+    input.checked = tags.includes(input.value);
+    input.disabled = !input.checked && tags.length >= MAX_TAGS;
+  }
+  for (const group of $('suggestions').children) group.hidden = !tags.includes(group.dataset.of);
+  $('tag-count').textContent = tags.length ? `${tags.length} of ${MAX_TAGS}` : `optional, up to ${MAX_TAGS}`;
 }
-
-function commitTagInput(typing = false) {
-  const input = $('tag-input'), words = input.value.split(/[,，、]/);
-  const rest = typing ? words.pop().trimStart() : ''; // a word that isn't finished yet
-  words.forEach(addTag);
-  input.value = rest;
-}
-
-// Looks at the text, not at keys: phone keyboards don't say which key it was, and pasting has none.
-for (const type of ['input', 'compositionend']) {
-  $('tag-input').addEventListener(type, (e) => {
-    if (!e.isComposing && /[,，、]/.test(e.target.value)) commitTagInput(true);
-  });
-}
-$('tag-input').addEventListener('keydown', (e) => {
-  if (e.key === 'Backspace' && !e.isComposing && !e.target.value && tags.length) { tags.pop(); saveTags(); }
-});
-$('tag-input').addEventListener('blur', () => commitTagInput());
-// Keeps the focus where it is. Adding the last tag on blur can push the button away from under the click.
-document.querySelector('.actions').onmousedown = (e) => e.preventDefault();
 
 // ---------- chat log ----------
 
@@ -282,7 +286,6 @@ async function start(chosen) {
 async function begin(chosen) {
   mode = chosen;
   $('home-error').textContent = '';
-  commitTagInput();
   if (mode === 'video') {
     try {
       localStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
@@ -361,7 +364,7 @@ $('start-text').onclick = () => start('text');
 $('next').onclick = next;
 $('stop').onclick = stop;
 $('report').onclick = report;
-$('setup').onsubmit = (e) => { e.preventDefault(); commitTagInput(); }; // Enter
+$('setup').onsubmit = (e) => e.preventDefault();
 $('remote').onplaying = () => { if (pc || DEMO) $('chat').dataset.live = ''; };
 $('mic').onclick = () => toggleTrack('audio', $('mic'), 'Mute', 'Unmute');
 $('cam').onclick = () => toggleTrack('video', $('cam'), 'Camera off', 'Camera on');
@@ -412,8 +415,10 @@ class FakeSocket {
 // ---------- boot ----------
 
 try {
-  const saved = JSON.parse(localStorage.getItem('tags'));
-  tags = (Array.isArray(saved) ? saved : []).map(cleanTag).filter(Boolean).slice(0, MAX_TAGS);
+  const saved = JSON.parse(localStorage.getItem('tags')) || [];
+  // Only what the page can show, or people would be matched on something they can't see or remove.
+  tags = Object.keys(INTERESTS).filter((c) => saved.includes(c))
+    .flatMap((c) => [c, ...INTERESTS[c].filter((t) => saved.includes(t))]).slice(0, MAX_TAGS);
 } catch { tags = []; }
 renderTags();
 pollOnline();
