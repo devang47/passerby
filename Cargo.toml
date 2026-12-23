@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
+description = "Random one-to-one video and text chat on a single Rust server"
+repository = "https://github.com/devang47/passerby"
 
 [dependencies]
 axum = { version = "0.8.9", features = ["ws"] }

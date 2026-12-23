@@ -19,6 +19,7 @@ Click it for the [20-second video with sound](demo/passerby-short.mp4). The numb
 Needs Rust 1.88 or newer.
 
 ```
+git clone https://github.com/devang47/passerby && cd passerby
 cargo run        # http://localhost:3000, open it in two tabs
 ```
 
