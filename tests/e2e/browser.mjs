@@ -69,11 +69,7 @@ async function open({ width = 1280, height = 800 } = {}) {
     },
     click: (id) => page.eval(`document.getElementById('${id}').click()`),
     state: (s) => page.until(`document.getElementById('chat').dataset.state === '${s}'`, `state ${s}`),
-    // Like a phone keyboard or a paste: the text changes, but no key event says how.
-    insert: (text) => cmd('Input.insertText', { text }),
-    async enter() {
-      for (const type of ['keyDown', 'keyUp']) await cmd('Input.dispatchKeyEvent', { type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
-    },
+    pick: (name) => page.eval(`document.querySelector('.pill input[value="${name}"]').click()`),
     say: (text) => page.eval(`document.getElementById('text').value = ${JSON.stringify(text)}; document.getElementById('send').click()`),
     sees: (text) => page.until(`document.getElementById('log').textContent.includes(${JSON.stringify(text)})`, `log shows "${text}"`),
     async shot(name) {
@@ -99,17 +95,23 @@ try {
   const a = await open(), b = await open({ width: 390, height: 844 });
   await a.shot('home-desktop'); await b.shot('home-mobile');
 
-  await step('interests from a phone keyboard, a paste and Enter', async () => {
-    await b.eval(`document.getElementById('tag-input').focus()`);
-    for (const c of 'music, rust,') await b.insert(c);
-    assert.deepEqual(await b.eval('tags'), ['music', 'rust']);
-    await b.insert('football, 映画、a very long interest indeed 🙂, coo');
-    assert.deepEqual(await b.eval('tags'), ['music', 'rust', 'football', '映画', 'a very long interest ind']);
-    assert.equal(await b.eval(`document.getElementById('tag-input').value`), 'coo');
-    await b.insert('king'); await b.enter();
-    assert.equal(await b.eval('tags.at(-1)'), 'cooking');
-    assert.equal(await b.eval(`cleanTag('x'.repeat(23) + '🙂🙂')`), 'x'.repeat(23) + '🙂'); // not cut in half
-    await b.eval('tags = []; saveTags()');
+  await step('pick categories and their suggested tags', async () => {
+    const shown = () => b.eval(`[...document.querySelectorAll('#suggestions fieldset:not([hidden])')].map((g) => g.dataset.of)`);
+    const names = await b.eval('Object.entries(INTERESTS).flat(2)');
+    assert.equal(new Set(names).size, names.length);
+    assert.ok(names.every((n) => n.length <= 24 && n === n.toLowerCase()));
+    assert.deepEqual(await shown(), []);
+    for (const name of ['music', 'food', 'jazz', 'rock', 'coffee']) await b.pick(name);
+    assert.deepEqual(await shown(), ['music', 'food']);
+    await b.shot('home-picked');
+    for (const name of ['pop', 'vegan', 'baking', 'tech']) await b.pick(name); // the 9th is refused
+    assert.deepEqual(await b.eval('tags'), ['music', 'food', 'jazz', 'rock', 'coffee', 'pop', 'vegan', 'baking']);
+    await b.pick('music'); // takes its tags with it
+    assert.deepEqual(await b.eval('tags'), ['food', 'coffee', 'vegan', 'baking']);
+    await b.eval(`localStorage.setItem('tags', '["food", "coffee", "jazz", "typed long ago"]'); location.reload()`);
+    await b.until(`document.readyState === 'complete' && tags.length`, 'picks survive a reload');
+    assert.deepEqual(await b.eval('tags'), ['food', 'coffee']); // but none that can't be seen
+    await b.pick('food');
   });
   await step('home page shows how many people are online', async () => {
     await a.until(`/^\\d+ online$/.test(document.querySelector('#home .online').textContent)`);
@@ -184,11 +186,12 @@ try {
   });
   await step('three people: the two sharing a tag pair up', async () => {
     const c = await open();
-    for (const [p, tag] of [[a, 'chess'], [b, 'rust'], [c, 'rust']]) {
-      await p.eval(`tags = ['${tag}']; renderTags()`); await p.click('start-text');
+    for (const [p, ...picks] of [[a, 'gaming', 'chess'], [b, 'tech', 'ai'], [c, 'tech', 'rust']]) {
+      for (const name of picks) await p.pick(name);
+      await p.click('start-text');
     }
     await b.state('chatting'); await c.state('chatting');
-    assert.match(await c.eval(`document.getElementById('status').textContent`), /both like rust/);
+    assert.match(await c.eval(`document.getElementById('status').textContent`), /both like tech\./);
     assert.equal(await a.eval(`document.getElementById('chat').dataset.state`), 'searching');
     await c.shot('chat-text');
     await c.close(); await b.sees('Stranger has left');

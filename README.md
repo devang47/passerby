@@ -156,3 +156,7 @@ Not built, because one small server already holds far more people than this demo
 6. **What the rules cost.** Waiting people are indexed by interest. Someone with no interests still scans the queue, about half a millisecond with 50,000 waiting. With much larger pools, index by language and region too.
 
 At a cautious 100,000 users per server, with HTTPS handled in front of it, a million people online at once is about ten servers plus spares. Billions of *registered* users is a different number from people online at the same moment, and only the second one sizes this system. What code doesn't solve at that size is abuse, age verification and legal exposure, and those are the real reason to think twice.
+
+## License
+
+[MIT](LICENSE)
