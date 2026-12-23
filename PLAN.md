@@ -3,8 +3,6 @@
 Random 1:1 video and text chat. Rust server, plain-JS browser client.
 A portfolio project: the goal is a working public demo plus measured performance numbers, not a moderated consumer product.
 
-"Passerby" is a placeholder name used in the frontend. Rename freely.
-
 ## Decisions already made
 
 | Topic | Decision |
